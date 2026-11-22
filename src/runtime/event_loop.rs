@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::app::bootstrap::CompositorIntegration;
 use crate::app::state::{App, Monitor};
-use crate::render::{drm::converter::VaapiConverter, shader::Shader};
+use crate::render::shader::Shader;
 use anyhow::Context;
 use calloop::{
     EventLoop, LoopHandle,
@@ -331,31 +331,6 @@ fn render_drm_frame<F>(app: &mut App, frame: *mut AVFrame, should_render: F)
 where
     F: Fn(&[Monitor], usize) -> bool,
 {
-    if app.converter.is_none() {
-        let w = unsafe { (*frame).width };
-        let h = unsafe { (*frame).height };
-        let frames = match app.decoder.hw_frames_ctx() {
-            Some(f) => f,
-            None => {
-                tracing::error!("VAAPI converter: hw_frames_ctx not available");
-                app.frame_queue.commit_read();
-                app.stop_main_loop();
-                return;
-            }
-        };
-        match unsafe { VaapiConverter::create_nv12_to_bgra_graph_filter(frames.as_ptr(), w, h) } {
-            Ok(converter) => {
-                app.converter = Some(converter);
-            }
-            Err(e) => {
-                tracing::error!("Failed to create VAAPI converter: {e:#}");
-                app.frame_queue.commit_read();
-                app.stop_main_loop();
-                return;
-            }
-        }
-    }
-
     let (buf, buf_w, buf_h) = {
         let wbs = match app.get_or_create_wl_buffer(unsafe { &mut *frame }) {
             Ok(Some(wbs)) => wbs,

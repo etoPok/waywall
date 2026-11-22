@@ -18,18 +18,17 @@ impl VaapiConverter {
     ///   from `av_hwdevice_ctx_create` with `AV_HWDEVICE_TYPE_VAAPI` (e.g.
     ///   `Decoder.hw_device_ctx`) and must remain valid for the duration of the
     ///   call. The graph retains a reference via `av_buffer_ref`.
-    /// - `width` and `height` must be positive and match the dimensions of
-    ///   frames that will be fed to `convert` (VAAPI `AVFrame.width/height`).
-    ///   (caller must ensure the decoder was configured with compatible
-    ///   `AVHWFramesContext`).
     /// - Caller must ensure FFmpeg `libavfilter` is initialized for `VAAPI`
     ///   and that `scale_vaapi`/`buffer`/`buffersink` filters are available.
     pub unsafe fn create_nv12_to_bgra_graph_filter(
         hw_frames_ctx: *mut AVBufferRef,
-        width: i32,
-        height: i32,
     ) -> Result<Self> {
         unsafe {
+            let (width, height) = {
+                let hwf_ctx = (*hw_frames_ctx).data as *mut AVHWFramesContext;
+                ((*hwf_ctx).width, (*hwf_ctx).height)
+            };
+
             let mut graph = avfilter_graph_alloc();
             if graph.is_null() {
                 anyhow::bail!("avfilter_graph_alloc failed");

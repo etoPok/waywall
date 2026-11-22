@@ -261,38 +261,6 @@ where
     }
 
     use tracing::{error, warn};
-    use waywall::render::drm::converter::VaapiConverter;
-
-    if app.converter.is_none() {
-        let w = unsafe { (*frame).width };
-        let h = unsafe { (*frame).height };
-        let hw_frames_ctx = match app.decoder.hw_frames_ctx() {
-            Some(f) => f,
-            None => {
-                error!("VAAPI converter: hw_frames_ctx not available");
-                app.frame_queue.commit_read();
-                if let Some(ref signal) = app.main_loop_signal {
-                    signal.stop();
-                }
-                return;
-            }
-        };
-        match unsafe {
-            VaapiConverter::create_nv12_to_bgra_graph_filter(hw_frames_ctx.as_ptr(), w, h)
-        } {
-            Ok(converter) => {
-                app.converter = Some(converter);
-            }
-            Err(e) => {
-                error!("Failed to create VAAPI converter: {e:#}");
-                app.frame_queue.commit_read();
-                if let Some(ref signal) = app.main_loop_signal {
-                    signal.stop();
-                }
-                return;
-            }
-        }
-    }
 
     let (buf, buf_w, buf_h) = {
         let wbs = match app.get_or_create_wl_buffer(unsafe { &mut *frame }) {

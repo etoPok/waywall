@@ -143,6 +143,30 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     let (ping_source, error_ping_source) = start_decoder(&mut app, &video_path, render_node)?;
     configure_timing(&app.decoder, &mut app.timing, args.fps);
 
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while (app.frame_queue.is_empty() || app.decoder.hw_frames_ctx().is_none())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    if !app.frame_queue.is_empty()
+        && let Some(hw_frames_ctx) = app.decoder.hw_frames_ctx()
+    {
+        app.converter = match unsafe {
+            crate::render::drm::converter::VaapiConverter::create_nv12_to_bgra_graph_filter(
+                hw_frames_ctx.as_ptr(),
+            )
+        } {
+            Ok(converter) => Some(converter),
+            Err(e) => {
+                anyhow::bail!("Failed to create VAAPI converter: {e:#}");
+            }
+        }
+    } else {
+        anyhow::bail!("Failed to create VaapiConverter: hw_frames_ctx not initialized in time")
+    }
+
     Ok(BootstrapOutput {
         app,
         queue,
