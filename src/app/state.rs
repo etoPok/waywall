@@ -3,19 +3,13 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use calloop::{LoopHandle, LoopSignal};
-use ffmpeg_sys_next::{AVFrame, av_frame_free, av_frame_unref};
 use wayland_backend::client::ObjectId;
 use wayland_client::Proxy;
-use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
-use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::{
-    Flags, ZwpLinuxBufferParamsV1,
-};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 
-use crate::render::drm::converter::VaapiConverter;
-use crate::render::drm::frame::DrmFrame;
+use crate::render::drm::frame::WlBufferManager;
 use crate::render::state::{GlContext, RenderState};
 use crate::video::decoder::Decoder;
 use crate::video::frame_queue::FrameQueue;
@@ -94,50 +88,6 @@ fn all_monitors_occluded(monitors: &[Monitor]) -> bool {
     !monitors.is_empty() && monitors.iter().all(|m| m.occluded)
 }
 
-pub struct WlBufferState {
-    pub wl_buffer: Option<WlBuffer>,
-    pub bgra_frame: *mut AVFrame,
-    pub drm_frame: *mut AVFrame,
-    pub drm_frame_wrapper: DrmFrame,
-    pub params: Option<ZwpLinuxBufferParamsV1>,
-    pub in_use: bool,
-}
-
-impl Default for WlBufferState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WlBufferState {
-    pub fn new() -> Self {
-        Self {
-            wl_buffer: None,
-            bgra_frame: std::ptr::null_mut(),
-            drm_frame: std::ptr::null_mut(),
-            drm_frame_wrapper: DrmFrame::new(),
-            params: None,
-            in_use: false,
-        }
-    }
-}
-
-impl Drop for WlBufferState {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.drm_frame.is_null() {
-                av_frame_free(&mut self.drm_frame);
-            }
-            if !self.bgra_frame.is_null() {
-                av_frame_free(&mut self.bgra_frame);
-            }
-            if let Some(p) = &mut self.params {
-                p.destroy();
-            }
-        }
-    }
-}
-
 pub struct OcclusionRuntime {
     /// Handle of the main event loop.
     pub loop_handle: LoopHandle<'static, App>,
@@ -158,11 +108,10 @@ impl OcclusionRuntime {
 pub struct App {
     pub wl_conn: WlConnection,
 
-    pub wl_buffer_states: [Option<WlBufferState>; 3],
-    pub converter: Option<VaapiConverter>,
-
     pub monitors: Vec<Monitor>,
     pub main_loop_signal: Option<LoopSignal>,
+
+    pub wl_buffer_manager: Option<WlBufferManager>,
 
     /// Present only when output occlusion detection is enabled.
     pub occlusion: Option<OcclusionRuntime>,
@@ -195,9 +144,8 @@ impl App {
             wl_conn,
             decoder,
             timing,
-            wl_buffer_states: std::array::from_fn(|_| None),
-            converter: None,
             monitors: Vec::new(),
+            wl_buffer_manager: None,
             main_loop_signal: None,
             occlusion: None,
             use_hwdec: false,
@@ -222,87 +170,6 @@ impl App {
     /// Outputs that are not bound are ignored.
     pub fn set_output_occluded(&mut self, output: &str, occluded: bool) {
         set_monitor_occluded(&mut self.monitors, output, occluded);
-    }
-
-    pub fn get_or_create_wl_buffer(
-        &mut self,
-        vaapi_frame: &mut AVFrame,
-    ) -> anyhow::Result<Option<&WlBufferState>> {
-        let Some(wl_buffer_state) = self
-            .wl_buffer_states
-            .iter_mut()
-            .find(|s| s.as_ref().is_some_and(|wbs| !wbs.in_use) || s.is_none())
-        else {
-            return Ok(None);
-        };
-
-        if wl_buffer_state.is_some() {
-            let wbs = wl_buffer_state.as_mut().unwrap();
-
-            unsafe {
-                if !wbs.bgra_frame.is_null() {
-                    av_frame_unref(wbs.bgra_frame);
-                }
-                if !wbs.drm_frame.is_null() {
-                    av_frame_unref(wbs.drm_frame);
-                }
-            }
-
-            if let Some(old_buf) = wbs.wl_buffer.take() {
-                old_buf.destroy();
-            }
-            if let Some(old_params) = wbs.params.take() {
-                old_params.destroy();
-            }
-        } else {
-            wl_buffer_state.replace(WlBufferState::new());
-        }
-
-        let converter = self
-            .converter
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("VaapiConverter not initialized"))?;
-
-        let wbs = wl_buffer_state.as_mut().unwrap();
-        unsafe { converter.convert(vaapi_frame as *mut AVFrame, &mut wbs.bgra_frame) }?;
-        unsafe {
-            wbs.drm_frame_wrapper
-                .map(wbs.bgra_frame, &mut wbs.drm_frame)
-        }?;
-
-        let dmabuf = self.wl_conn.dmabuf.as_ref().unwrap();
-        let params = dmabuf.create_params(&self.wl_conn.qh, ());
-
-        let mut plane_idx = 0u32;
-        for layer in wbs.drm_frame_wrapper.layers.iter() {
-            for plane in layer.planes.iter() {
-                let borrowed_fd = unsafe { std::os::unix::io::BorrowedFd::borrow_raw(plane.fd) };
-                params.add(
-                    borrowed_fd,
-                    plane_idx,
-                    plane.offset,
-                    plane.stride,
-                    plane.modifier_hi,
-                    plane.modifier_lo,
-                );
-                plane_idx += 1;
-            }
-        }
-
-        let wl_buffer = params.create_immed(
-            wbs.drm_frame_wrapper.width,
-            wbs.drm_frame_wrapper.height,
-            wbs.drm_frame_wrapper.format,
-            Flags::empty(),
-            &self.wl_conn.qh,
-            (),
-        );
-
-        wbs.wl_buffer = Some(wl_buffer);
-        wbs.params = Some(params);
-        wbs.in_use = true;
-
-        Ok(wl_buffer_state.as_ref())
     }
 
     pub fn wait_dispatch_events<F>(

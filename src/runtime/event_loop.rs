@@ -332,7 +332,12 @@ where
     F: Fn(&[Monitor], usize) -> bool,
 {
     let (buf, buf_w, buf_h) = {
-        let wbs = match app.get_or_create_wl_buffer(unsafe { &mut *frame }) {
+        let result = match app
+            .wl_buffer_manager
+            .as_mut()
+            .unwrap()
+            .get_wl_buffer(unsafe { &mut *frame })
+        {
             Ok(Some(wbs)) => wbs,
             Ok(None) => {
                 app.frame_queue.commit_read();
@@ -347,9 +352,9 @@ where
             }
         };
         (
-            wbs.wl_buffer.as_ref().unwrap().clone(),
-            wbs.drm_frame_wrapper.width,
-            wbs.drm_frame_wrapper.height,
+            result.0.wl_buffer.as_ref().unwrap().clone(),
+            result.1,
+            result.2,
         )
     };
 

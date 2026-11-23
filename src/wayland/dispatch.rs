@@ -147,8 +147,10 @@ impl Dispatch<WlBuffer, ()> for App {
         _conn: &Connection,
         _qh: &QueueHandle<App>,
     ) {
-        if let wl_buffer::Event::Release = event {
-            for wbs in state.wl_buffer_states.iter_mut().flatten() {
+        if let wl_buffer::Event::Release = event
+            && let Some(drm_b_m) = state.wl_buffer_manager.as_mut()
+        {
+            for wbs in drm_b_m.buffers.iter_mut().flatten() {
                 if wbs.wl_buffer.as_ref().is_some_and(|b| b.id() == proxy.id()) {
                     wbs.in_use = false;
                     break;

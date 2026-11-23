@@ -153,12 +153,16 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     if !app.frame_queue.is_empty()
         && let Some(hw_frames_ctx) = app.decoder.hw_frames_ctx()
     {
-        app.converter = match unsafe {
+        app.wl_buffer_manager = match unsafe {
             crate::render::drm::converter::VaapiConverter::create_nv12_to_bgra_graph_filter(
                 hw_frames_ctx.as_ptr(),
             )
         } {
-            Ok(converter) => Some(converter),
+            Ok(converter) => Some(crate::render::drm::frame::WlBufferManager::new(
+                app.wl_conn.qh.clone(),
+                app.wl_conn.dmabuf.as_ref().unwrap().clone(),
+                converter,
+            )),
             Err(e) => {
                 anyhow::bail!("Failed to create VAAPI converter: {e:#}");
             }

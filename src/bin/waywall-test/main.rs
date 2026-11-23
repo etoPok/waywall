@@ -95,9 +95,9 @@ fn main() -> anyhow::Result<()> {
     );
 
     if test_args.prod.use_hwdec {
-        let total = app.wl_buffer_states.iter().filter(|s| s.is_some()).count();
-        let in_use = app
-            .wl_buffer_states
+        let drm_buffer_states = app.wl_buffer_manager.as_ref().unwrap().buffers.as_ref();
+        let total = drm_buffer_states.iter().filter(|s| s.is_some()).count();
+        let in_use = drm_buffer_states
             .iter()
             .flatten()
             .filter(|wbs| wbs.in_use)
@@ -105,7 +105,7 @@ fn main() -> anyhow::Result<()> {
         info!(
             "total_buffers={}/{}, in_use={}",
             total,
-            app.wl_buffer_states.len(),
+            drm_buffer_states.len(),
             in_use,
         );
     } else {
@@ -260,27 +260,30 @@ where
         );
     }
 
-    use tracing::{error, warn};
-
     let (buf, buf_w, buf_h) = {
-        let wbs = match app.get_or_create_wl_buffer(unsafe { &mut *frame }) {
+        let result = match app
+            .wl_buffer_manager
+            .as_mut()
+            .unwrap()
+            .get_wl_buffer(unsafe { &mut *frame })
+        {
             Ok(Some(wbs)) => wbs,
             Ok(None) => {
                 app.frame_queue.commit_read();
                 app.dropped_frames += 1;
-                warn!("WlBuffer not free. Dropped frame");
+                tracing::warn!("WlBuffer not free. Dropped frame");
                 return;
             }
             Err(e) => {
-                error!("{e:#}");
+                tracing::error!("{e:#}");
                 app.frame_queue.commit_read();
                 return;
             }
         };
         (
-            wbs.wl_buffer.as_ref().unwrap().clone(),
-            wbs.drm_frame_wrapper.width,
-            wbs.drm_frame_wrapper.height,
+            result.0.wl_buffer.as_ref().unwrap().clone(),
+            result.1,
+            result.2,
         )
     };
 
