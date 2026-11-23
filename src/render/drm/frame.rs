@@ -4,8 +4,7 @@ use ffmpeg_sys_next::{
 };
 use wayland_client::{QueueHandle, protocol::wl_buffer::WlBuffer};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
-    zwp_linux_buffer_params_v1::{Flags, ZwpLinuxBufferParamsV1},
-    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+    zwp_linux_buffer_params_v1::Flags, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 
 use crate::render::drm::converter::VaapiConverter;
@@ -20,7 +19,6 @@ pub struct WlBufferState {
     pub wl_buffer: Option<WlBuffer>,
     pub bgra_frame: *mut AVFrame,
     pub drm_frame: *mut AVFrame,
-    pub params: Option<ZwpLinuxBufferParamsV1>,
     pub in_use: bool,
 }
 
@@ -30,7 +28,6 @@ impl WlBufferState {
             wl_buffer: None,
             bgra_frame: std::ptr::null_mut(),
             drm_frame: std::ptr::null_mut(),
-            params: None,
             in_use: false,
         }
     }
@@ -50,9 +47,6 @@ impl Drop for WlBufferState {
             unsafe {
                 av_frame_free(&mut self.bgra_frame);
             }
-        }
-        if let Some(p) = &mut self.params {
-            p.destroy();
         }
     }
 }
@@ -104,9 +98,6 @@ impl WlBufferManager {
 
             if let Some(old_buf) = wbs.wl_buffer.take() {
                 old_buf.destroy();
-            }
-            if let Some(old_params) = wbs.params.take() {
-                old_params.destroy();
             }
         } else {
             wl_buffer_state.replace(WlBufferState::new());
@@ -166,7 +157,6 @@ impl WlBufferManager {
         };
         wbs.wl_buffer =
             Some(params.create_immed(width, height, format, Flags::empty(), &self.qh, ()));
-        wbs.params = Some(params);
         wbs.in_use = true;
 
         Ok(Some((wl_buffer_state.as_ref().unwrap(), width, height)))
