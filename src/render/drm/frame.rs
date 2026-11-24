@@ -158,6 +158,7 @@ impl WlBufferManager {
         wbs.wl_buffer =
             Some(params.create_immed(width, height, format, Flags::empty(), &self.qh, ()));
         wbs.in_use = true;
+        params.destroy();
 
         Ok(Some((wl_buffer_state.as_ref().unwrap(), width, height)))
     }
