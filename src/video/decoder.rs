@@ -411,6 +411,7 @@ fn decode_loop(
     let mut packet = unsafe { av_packet_alloc() };
     if packet.is_null() {
         error!("Failed to allocate packet");
+        ping_error.ping();
         return;
     }
 
