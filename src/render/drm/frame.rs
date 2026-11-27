@@ -7,7 +7,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::Flags, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 
-use crate::render::drm::converter::VaapiConverter;
+use crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph;
 
 impl Default for WlBufferState {
     fn default() -> Self {
@@ -54,7 +54,7 @@ impl Drop for WlBufferState {
 pub struct WlBufferManager {
     qh: QueueHandle<crate::app::state::App>,
     dmabuf: ZwpLinuxDmabufV1,
-    converter: VaapiConverter,
+    vaapi_scale_filter_graph: VaapiScaleFilterGraph,
     pub buffers: [Option<WlBufferState>; 3],
 }
 
@@ -62,12 +62,12 @@ impl WlBufferManager {
     pub fn new(
         qh: QueueHandle<crate::app::state::App>,
         dmabuf: ZwpLinuxDmabufV1,
-        converter: VaapiConverter,
+        vaapi_scale_filter_graph: VaapiScaleFilterGraph,
     ) -> Self {
         Self {
             qh,
             dmabuf,
-            converter,
+            vaapi_scale_filter_graph,
             buffers: std::array::from_fn(|_| None),
         }
     }
@@ -105,8 +105,8 @@ impl WlBufferManager {
 
         let wbs = wl_buffer_state.as_mut().unwrap();
         unsafe {
-            self.converter
-                .convert(vaapi_frame as *mut AVFrame, &mut wbs.bgra_frame)
+            self.vaapi_scale_filter_graph
+                .get_frame(vaapi_frame as *mut AVFrame, &mut wbs.bgra_frame)
         }?;
 
         let drm_frame_descriptor = unsafe { *map_drm(&mut wbs.drm_frame, wbs.bgra_frame)? };

@@ -154,21 +154,23 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
         && let Some(hw_frames_ctx) = app.decoder.hw_frames_ctx()
     {
         app.wl_buffer_manager = match unsafe {
-            crate::render::drm::converter::VaapiConverter::create_nv12_to_bgra_graph_filter(
+            crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph::create(
                 hw_frames_ctx.as_ptr(),
             )
         } {
-            Ok(converter) => Some(crate::render::drm::frame::WlBufferManager::new(
+            Ok(vaapi_scale_filter_graph) => Some(crate::render::drm::frame::WlBufferManager::new(
                 app.wl_conn.qh.clone(),
                 app.wl_conn.dmabuf.as_ref().unwrap().clone(),
-                converter,
+                vaapi_scale_filter_graph,
             )),
             Err(e) => {
-                anyhow::bail!("Failed to create VAAPI converter: {e:#}");
+                anyhow::bail!("Failed to create VaapiScaleFilterGraph: {e:#}");
             }
         }
     } else {
-        anyhow::bail!("Failed to create VaapiConverter: hw_frames_ctx not initialized in time")
+        anyhow::bail!(
+            "Failed to create VaapiScaleFilterGraph: hw_frames_ctx not initialized in time"
+        )
     }
 
     Ok(BootstrapOutput {

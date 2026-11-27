@@ -4,13 +4,13 @@ use anyhow::Result;
 use ffmpeg_sys_next::*;
 use tracing::debug;
 
-pub struct VaapiConverter {
+pub struct VaapiScaleFilterGraph {
     graph: *mut AVFilterGraph,
     src_ctx: *mut AVFilterContext,
     sink_ctx: *mut AVFilterContext,
 }
 
-impl VaapiConverter {
+impl VaapiScaleFilterGraph {
     /// Creates a VAAPI `scale_vaapi` filter graph for `NV12 -> BGRA` conversion.
     ///
     /// # Safety
@@ -20,9 +20,7 @@ impl VaapiConverter {
     ///   call. The graph retains a reference via `av_buffer_ref`.
     /// - Caller must ensure FFmpeg `libavfilter` is initialized for `VAAPI`
     ///   and that `scale_vaapi`/`buffer`/`buffersink` filters are available.
-    pub unsafe fn create_nv12_to_bgra_graph_filter(
-        hw_frames_ctx: *mut AVBufferRef,
-    ) -> Result<Self> {
+    pub unsafe fn create(hw_frames_ctx: *mut AVBufferRef) -> Result<Self> {
         unsafe {
             let (width, height) = {
                 let hwf_ctx = (*hw_frames_ctx).data as *mut AVHWFramesContext;
@@ -147,7 +145,7 @@ impl VaapiConverter {
                 anyhow::bail!("graph config failed: {}", ret);
             }
 
-            Ok(VaapiConverter {
+            Ok(VaapiScaleFilterGraph {
                 graph,
                 src_ctx,
                 sink_ctx,
@@ -167,10 +165,10 @@ impl VaapiConverter {
     ///   valid `AVFrame`. On success `*bgra_frame` is owned by the caller and
     ///   must be freed with `av_frame_free`/`av_frame_unref`; on failure it
     ///   is freed internally.
-    /// - `self` must have been created by `VaapiConverter::new` with matching
+    /// - `self` must have been created by `VaapiScaleFilterGraph::new` with matching
     ///   `width/height` and must not be concurrently accessed. The underlying
     ///   `AVFilterGraph` must remain valid.
-    pub unsafe fn convert(
+    pub unsafe fn get_frame(
         &mut self,
         vaapi_frame: *mut AVFrame,
         bgra_frame: &mut *mut AVFrame,
@@ -179,12 +177,12 @@ impl VaapiConverter {
             if bgra_frame.is_null() {
                 *bgra_frame = av_frame_alloc();
                 if (*bgra_frame).is_null() {
-                    anyhow::bail!("av_frame_alloc failed for convert!");
+                    anyhow::bail!("av_frame_alloc failed for VaapiScaleFilterGraph!");
                 }
             }
 
             // debug!(
-            //     "VaapiConverter::convert incoming w={} h={} fmt={} pts={} pkt_dts={} best_effort={}",
+            //     "incoming w={} h={} fmt={} pts={} pkt_dts={} best_effort={}",
             //     (*vaapi_frame).width,
             //     (*vaapi_frame).height,
             //     (*vaapi_frame).format,
@@ -207,7 +205,7 @@ impl VaapiConverter {
             if ret < 0 {
                 av_frame_free(bgra_frame);
                 if ret == AVERROR(EAGAIN) {
-                    anyhow::bail!("converter needs more input");
+                    anyhow::bail!("VaapiScaleFilterGraph needs more input");
                 }
                 anyhow::bail!("buffersink_get_frame failed: {}", ret);
             }
@@ -217,13 +215,13 @@ impl VaapiConverter {
     }
 }
 
-impl Drop for VaapiConverter {
+impl Drop for VaapiScaleFilterGraph {
     fn drop(&mut self) {
-        unsafe {
-            if !self.graph.is_null() {
+        if !self.graph.is_null() {
+            unsafe {
                 avfilter_graph_free(&mut self.graph);
-                debug!("VaapiConverter drop called")
             }
+            debug!("VaapiScaleFilterGraph frred");
         }
     }
 }
