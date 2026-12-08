@@ -15,6 +15,7 @@ use crate::compositor::{
     hyprland::Hyprland,
 };
 use crate::render::drm::node::render_node_from_main_device;
+use crate::render::drm::scale::{scale_factor, scaled_dimensions};
 use crate::render::egl::{
     create_egl_ctx, create_egl_surface, eglDestroyContext, eglDestroySurface, eglMakeCurrent,
     eglSwapInterval, init_egl_display, wl_egl_window_destroy,
@@ -153,12 +154,7 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     if !app.frame_queue.is_empty()
         && let Some(hw_frames_ctx) = app.decoder.hw_frames_ctx()
     {
-        enum ScalePolicy {
-            Native,
-            Fit,
-            Fill,
-        }
-        let p = ScalePolicy::Fill;
+        let p = args.scale_policy;
         let frame = app
             .frame_queue
             .try_get_read_slot()
@@ -166,18 +162,16 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
         let (frame_width, frame_height) = unsafe { ((*frame).width, (*frame).height) };
 
         for monitor in app.monitors.iter_mut() {
-            let f = match p {
-                ScalePolicy::Native => 1.0,
-                ScalePolicy::Fit => (monitor.physical_width as f64 / frame_width as f64)
-                    .min(monitor.physical_height as f64 / frame_height as f64)
-                    .min(1.0),
-                ScalePolicy::Fill => (monitor.physical_width as f64 / frame_width as f64)
-                    .max(monitor.physical_height as f64 / frame_height as f64)
-                    .min(1.0),
-            };
-
-            monitor.dst_width = ((frame_width as f64 * f) as i32) & !1;
-            monitor.dst_height = ((frame_height as f64 * f) as i32) & !1;
+            let f = scale_factor(
+                p,
+                frame_width as f64,
+                frame_height as f64,
+                monitor.physical_width as f64,
+                monitor.physical_height as f64,
+            );
+            let (dst_width, dst_height) = scaled_dimensions(frame_width, frame_height, f);
+            monitor.dst_width = dst_width;
+            monitor.dst_height = dst_height;
 
             if let std::collections::hash_map::Entry::Vacant(entry) = app
                 .vaapi_scale_filter_graphs

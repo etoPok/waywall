@@ -1,5 +1,7 @@
 use std::env;
 
+use crate::render::drm::scale::ScalePolicy;
+
 const FPS_MAX: u64 = 90;
 const FPS_MIN: u64 = 15;
 
@@ -10,6 +12,7 @@ pub struct Args {
     pub use_hwdec: bool,
     pub use_occlusion: bool,
     pub fps: Option<u64>,
+    pub scale_policy: ScalePolicy,
 }
 
 fn print_usage(program: &str) {
@@ -21,6 +24,7 @@ fn print_usage(program: &str) {
         "  --fps <{FPS_MIN}-{FPS_MAX}>              Define the target frame rate for video playback"
     );
     eprintln!("  --hwdec <no|vaapi>         Enable hardware-accelerated decoding (VA-API)");
+    eprintln!("  --scale <native|fit|fill>  Scaling policy for VAAPI (default: native)");
     eprintln!("  --occlusion <on|off>       Enable output occlusion");
     eprintln!("  -h, --help                 Show this help");
     eprintln!();
@@ -43,6 +47,7 @@ where
     let mut use_hwdec: bool = false;
     let mut use_occlusion: bool = false;
     let mut fps: Option<u64> = None;
+    let mut scale_policy: Option<ScalePolicy> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -76,6 +81,22 @@ where
                         ));
                     }
                 }
+            }
+            "--scale" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("error: --scale requires a value (native|fit|fill)".into());
+                }
+                scale_policy = Some(match args[i].as_str() {
+                    "native" => ScalePolicy::Native,
+                    "fit" => ScalePolicy::Fit,
+                    "fill" => ScalePolicy::Fill,
+                    other => {
+                        return Err(format!(
+                            "error: invalid --scale '{other}' (expected native|fit|fill)"
+                        ));
+                    }
+                });
             }
             "--occlusion" => {
                 i += 1;
@@ -127,6 +148,10 @@ where
         i += 1;
     }
 
+    if scale_policy.is_some() && !use_hwdec {
+        return Err("error: --scale only applies with --hwdec vaapi".into());
+    }
+
     let video_path = match video_path {
         Some(p) => p,
         None => return Err("error: missing video path".into()),
@@ -138,6 +163,7 @@ where
         use_hwdec,
         use_occlusion,
         fps,
+        scale_policy: scale_policy.unwrap_or(ScalePolicy::Native),
     })
 }
 
@@ -173,6 +199,7 @@ mod tests {
         assert!(!a.use_hwdec);
         assert!(!a.use_occlusion);
         assert_eq!(a.fps, None);
+        assert_eq!(a.scale_policy, ScalePolicy::Native);
     }
 
     #[test]
@@ -221,6 +248,45 @@ mod tests {
 
         let b = parse_from(args(&["waywall", "--hwdec", "no", "v.mp4"])).unwrap();
         assert!(!b.use_hwdec);
+    }
+
+    #[test]
+    fn parse_scale_values() {
+        for (value, expected) in [
+            ("native", ScalePolicy::Native),
+            ("fit", ScalePolicy::Fit),
+            ("fill", ScalePolicy::Fill),
+        ] {
+            let a = parse_from(args(&[
+                "waywall", "--hwdec", "vaapi", "--scale", value, "v.mp4",
+            ]))
+            .unwrap();
+            assert_eq!(a.scale_policy, expected);
+        }
+    }
+
+    #[test]
+    fn parse_scale_invalid_errors() {
+        let e = parse_from(args(&[
+            "waywall", "--hwdec", "vaapi", "--scale", "bad", "v.mp4",
+        ]))
+        .unwrap_err();
+        assert!(e.contains("invalid --scale"));
+
+        let e2 = parse_from(args(&["waywall", "--hwdec", "vaapi", "--scale"])).unwrap_err();
+        assert!(e2.contains("requires a value"));
+    }
+
+    #[test]
+    fn parse_scale_requires_vaapi() {
+        let e = parse_from(args(&["waywall", "--scale", "fit", "v.mp4"])).unwrap_err();
+        assert!(e.contains("only applies with --hwdec vaapi"));
+
+        let e2 = parse_from(args(&[
+            "waywall", "--hwdec", "no", "--scale", "fit", "v.mp4",
+        ]))
+        .unwrap_err();
+        assert!(e2.contains("only applies with --hwdec vaapi"));
     }
 
     #[test]

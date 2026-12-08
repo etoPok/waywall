@@ -12,6 +12,7 @@ fn print_usage(program: &str) {
     eprintln!("Options:");
     eprintln!("  -o, --output <name>        Output connector(s) to use (e.g. eDP-1, DP-3)");
     eprintln!("  --hwdec <no|vaapi>         Enable hardware-accelerated decoding (VA-API)");
+    eprintln!("  --scale <native|fit|fill>  Scaling policy for VAAPI (default: native)");
     eprintln!("  --occlusion <on|off>       Enable output occlusion");
     eprintln!("  -h, --help                 Show this help");
     eprintln!();
