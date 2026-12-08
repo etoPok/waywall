@@ -10,6 +10,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 
 use crate::render::drm::frame::WlBufferManager;
+use crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph;
 use crate::render::state::{GlContext, RenderState};
 use crate::video::decoder::Decoder;
 use crate::video::frame_queue::FrameQueue;
@@ -28,6 +29,9 @@ pub struct Monitor {
     pub physical_width: u32,
     pub physical_height: u32,
 
+    pub dst_width: i32,
+    pub dst_height: i32,
+
     pub occluded: bool,
 }
 
@@ -43,6 +47,8 @@ impl Monitor {
             layer_surface_configure: None,
             physical_width: 0,
             physical_height: 0,
+            dst_width: 0,
+            dst_height: 0,
             occluded: false,
         }
     }
@@ -112,6 +118,7 @@ pub struct App {
     pub main_loop_signal: Option<LoopSignal>,
 
     pub wl_buffer_manager: Option<WlBufferManager>,
+    pub vaapi_scale_filter_graphs: HashMap<i64, VaapiScaleFilterGraph>,
 
     /// Present only when output occlusion detection is enabled.
     pub occlusion: Option<OcclusionRuntime>,
@@ -146,6 +153,7 @@ impl App {
             timing,
             monitors: Vec::new(),
             wl_buffer_manager: None,
+            vaapi_scale_filter_graphs: HashMap::default(),
             main_loop_signal: None,
             occlusion: None,
             use_hwdec: false,

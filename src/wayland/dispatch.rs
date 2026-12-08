@@ -138,24 +138,19 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
     }
 }
 
-impl Dispatch<WlBuffer, ()> for App {
+impl Dispatch<WlBuffer, usize> for App {
     fn event(
         state: &mut App,
-        proxy: &WlBuffer,
+        _proxy: &WlBuffer,
         event: wl_buffer::Event,
-        _date: &(),
+        data: &usize,
         _conn: &Connection,
         _qh: &QueueHandle<App>,
     ) {
         if let wl_buffer::Event::Release = event
-            && let Some(drm_b_m) = state.wl_buffer_manager.as_mut()
+            && let Some(bm) = state.wl_buffer_manager.as_mut()
         {
-            for wbs in drm_b_m.buffers.iter_mut().flatten() {
-                if wbs.wl_buffer.as_ref().is_some_and(|b| b.id() == proxy.id()) {
-                    wbs.in_use = false;
-                    break;
-                }
-            }
+            bm.release_wbs(*data);
         }
     }
 }

@@ -95,18 +95,25 @@ fn main() -> anyhow::Result<()> {
     );
 
     if test_args.prod.use_hwdec {
-        let drm_buffer_states = app.wl_buffer_manager.as_ref().unwrap().buffers.as_ref();
-        let total = drm_buffer_states.iter().filter(|s| s.is_some()).count();
-        let in_use = drm_buffer_states
+        let wl_buffer_manager = app.wl_buffer_manager.as_ref().unwrap();
+        let total = wl_buffer_manager
+            .wbs()
+            .iter()
+            .filter(|s| s.is_some())
+            .count();
+        let used_wbs = wl_buffer_manager
+            .wbs()
             .iter()
             .flatten()
-            .filter(|wbs| wbs.in_use)
+            .filter(|wbs| wbs.in_use())
             .count();
         info!(
-            "total_buffers={}/{}, in_use={}",
+            "total_buffers={}/{}, used_wbs={}, used_wbs_calculated={}, max_wbs_count={}",
             total,
-            drm_buffer_states.len(),
-            in_use,
+            wl_buffer_manager.wbs().len(),
+            wl_buffer_manager.used_wbs(),
+            used_wbs,
+            wl_buffer_manager.max_wbs_count()
         );
     } else {
         info!(
@@ -260,41 +267,64 @@ where
         );
     }
 
-    let (buf, buf_w, buf_h) = {
-        let result = match app
-            .wl_buffer_manager
-            .as_mut()
-            .unwrap()
-            .get_wl_buffer(unsafe { &mut *frame })
-        {
-            Ok(Some(wbs)) => wbs,
-            Ok(None) => {
-                app.frame_queue.commit_read();
-                app.dropped_frames += 1;
-                tracing::warn!("WlBuffer not free. Dropped frame");
-                return;
-            }
-            Err(e) => {
-                tracing::error!("{e:#}");
-                app.frame_queue.commit_read();
-                return;
-            }
-        };
-        (
-            result.0.wl_buffer.as_ref().unwrap().clone(),
-            result.1,
-            result.2,
-        )
-    };
-
+    let wl_buffer_manager = app.wl_buffer_manager.as_mut().unwrap();
+    let mut cached: Option<(i64, usize)> = None;
     for (i, monitor) in app.monitors.iter().enumerate() {
         if !should_render(&app.monitors, i) {
             continue;
         }
 
+        let current_resolution = (monitor.dst_width * monitor.dst_height) as i64;
+        let wbs_id = match cached {
+            Some((res, id)) if res == current_resolution => id,
+            _ => {
+                let Some(wbs_id) = wl_buffer_manager.get_unused_wbs_idx() else {
+                    if i > 0 {
+                        break;
+                    }
+                    app.frame_queue.commit_read();
+                    app.dropped_frames += 1;
+                    return;
+                };
+                let Some(vaapi_scale_filter_graph) =
+                    app.vaapi_scale_filter_graphs.get_mut(&current_resolution)
+                else {
+                    tracing::error!(
+                        "VaapiScaleFilterGraph not found for resolution {}x{}",
+                        monitor.dst_width,
+                        monitor.dst_height
+                    );
+                    app.frame_queue.commit_read();
+                    app.stop_main_loop();
+                    return;
+                };
+
+                let dst_frame = match unsafe { vaapi_scale_filter_graph.convert(frame) } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::error!("convert failed: {e:#}");
+                        app.frame_queue.commit_read();
+                        app.stop_main_loop();
+                        return;
+                    }
+                };
+
+                if let Err(e) = unsafe { wl_buffer_manager.use_wl_buffer(wbs_id, dst_frame) } {
+                    tracing::error!("use_wl_buffer failed: {e:#}");
+                    app.frame_queue.commit_read();
+                    app.stop_main_loop();
+                    return;
+                }
+
+                cached = Some((current_resolution, wbs_id));
+                wbs_id
+            }
+        };
+
+        let wbs = wl_buffer_manager.wbs()[wbs_id].as_ref().unwrap();
         let surface = monitor.surface.as_ref().unwrap();
-        surface.attach(Some(&buf), 0, 0);
-        surface.damage_buffer(0, 0, buf_w, buf_h);
+        surface.attach(Some(wbs.wl_buffer()), 0, 0);
+        surface.damage_buffer(0, 0, wbs.dst_width(), wbs.dst_height());
         surface.commit();
     }
 

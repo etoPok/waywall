@@ -153,20 +153,67 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     if !app.frame_queue.is_empty()
         && let Some(hw_frames_ctx) = app.decoder.hw_frames_ctx()
     {
-        app.wl_buffer_manager = match unsafe {
-            crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph::create(
-                hw_frames_ctx.as_ptr(),
-            )
-        } {
-            Ok(vaapi_scale_filter_graph) => Some(crate::render::drm::frame::WlBufferManager::new(
-                app.wl_conn.qh.clone(),
-                app.wl_conn.dmabuf.as_ref().unwrap().clone(),
-                vaapi_scale_filter_graph,
-            )),
-            Err(e) => {
-                anyhow::bail!("Failed to create VaapiScaleFilterGraph: {e:#}");
+        enum ScalePolicy {
+            Native,
+            Fit,
+            Fill,
+        }
+        let p = ScalePolicy::Fill;
+        let frame = app
+            .frame_queue
+            .try_get_read_slot()
+            .context("frame not available for set ScalePolicy")?;
+        let (frame_width, frame_height) = unsafe { ((*frame).width, (*frame).height) };
+
+        for monitor in app.monitors.iter_mut() {
+            let f = match p {
+                ScalePolicy::Native => 1.0,
+                ScalePolicy::Fit => (monitor.physical_width as f64 / frame_width as f64)
+                    .min(monitor.physical_height as f64 / frame_height as f64)
+                    .min(1.0),
+                ScalePolicy::Fill => (monitor.physical_width as f64 / frame_width as f64)
+                    .max(monitor.physical_height as f64 / frame_height as f64)
+                    .min(1.0),
+            };
+
+            monitor.dst_width = ((frame_width as f64 * f) as i32) & !1;
+            monitor.dst_height = ((frame_height as f64 * f) as i32) & !1;
+
+            if let std::collections::hash_map::Entry::Vacant(entry) = app
+                .vaapi_scale_filter_graphs
+                .entry((monitor.dst_width * monitor.dst_height) as i64)
+            {
+                let graph = unsafe {
+                    crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph::create(
+                        hw_frames_ctx.as_ptr(),
+                        frame,
+                        app.decoder.time_base,
+                        monitor.dst_width,
+                        monitor.dst_height,
+                        "bgra",
+                    )
+                }
+                .context("Failed to create VaapiScaleFilterGraph")?;
+
+                tracing::info!(
+                    "VaapiScaleFilterGraph created: dst_w={} dst_h={}",
+                    monitor.dst_width,
+                    monitor.dst_height
+                );
+                entry.insert(graph);
             }
         }
+
+        // Groups identical resolutions so that render_drm_frame reuses
+        // a single WlBufferState per contiguous group.
+        app.monitors
+            .sort_by_key(|m| (m.dst_width * m.dst_height) as i64);
+
+        app.wl_buffer_manager = Some(crate::render::drm::frame::WlBufferManager::new(
+            app.wl_conn.qh.clone(),
+            app.wl_conn.dmabuf.as_ref().unwrap().clone(),
+            app.vaapi_scale_filter_graphs.len() * 3,
+        ));
     } else {
         anyhow::bail!(
             "Failed to create VaapiScaleFilterGraph: hw_frames_ctx not initialized in time"

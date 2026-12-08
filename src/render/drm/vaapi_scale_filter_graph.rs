@@ -1,51 +1,100 @@
 use std::ptr;
 
-use anyhow::Result;
 use ffmpeg_sys_next::*;
-use tracing::debug;
 
 pub struct VaapiScaleFilterGraph {
+    dst: *mut AVFrame,
     graph: *mut AVFilterGraph,
     src_ctx: *mut AVFilterContext,
     sink_ctx: *mut AVFilterContext,
 }
 
 impl VaapiScaleFilterGraph {
-    /// Creates a VAAPI `scale_vaapi` filter graph for `NV12 -> BGRA` conversion.
-    ///
     /// # Safety
-    /// - `hw_device_ctx` must be a valid, non-null `*mut AVBufferRef` obtained
-    ///   from `av_hwdevice_ctx_create` with `AV_HWDEVICE_TYPE_VAAPI` (e.g.
-    ///   `Decoder.hw_device_ctx`) and must remain valid for the duration of the
-    ///   call. The graph retains a reference via `av_buffer_ref`.
-    /// - Caller must ensure FFmpeg `libavfilter` is initialized for `VAAPI`
-    ///   and that `scale_vaapi`/`buffer`/`buffersink` filters are available.
-    pub unsafe fn create(hw_frames_ctx: *mut AVBufferRef) -> Result<Self> {
+    ///
+    /// - `hw_frames_ctx` must be non-null and point to a valid `AVBufferRef` whose
+    ///   `data` is an initialized VAAPI `AVHWFramesContext`; its `width`, `height`,
+    ///   `format` and `sw_format` are read. The graph keeps its own reference via
+    ///   `av_buffer_ref`, so the caller may drop theirs after this call.
+    /// - `frame` must be non-null, correctly aligned, dereferenceable for
+    ///   `size_of::<AVFrame>()` bytes, and alive and unchanged during the call;
+    ///   `width`, `height`, `sample_aspect_ratio`, `colorspace` and `color_range`
+    ///   are read to configure the graph.
+    /// - No concurrent access: neither another thread nor a reentrant Wayland
+    ///   callback on the same thread may modify `frame`, the `AVBufferRef` or the
+    ///   `AVHWFramesContext` while the graph is being built. `AVBufferRef`
+    ///   refcounts are atomic; these structs are not.
+    /// - `libavfilter` must be initialized with the `buffer`, `scale_vaapi` and
+    ///   `buffersink` filters registered.
+    pub unsafe fn create(
+        hw_frames_ctx: *mut AVBufferRef,
+        frame: *const AVFrame,
+        time_base: ffmpeg_sys_next::AVRational,
+        dst_width: i32,
+        dst_height: i32,
+        dst_fmt: &str,
+    ) -> anyhow::Result<Self> {
         unsafe {
-            let (width, height) = {
-                let hwf_ctx = (*hw_frames_ctx).data as *mut AVHWFramesContext;
-                ((*hwf_ctx).width, (*hwf_ctx).height)
+            if frame.is_null() {
+                anyhow::bail!("frame is null");
+            }
+
+            let hwf = &*((*hw_frames_ctx).data as *mut AVHWFramesContext);
+            let (src_w, src_h, sar, colorspace, color_range) = {
+                (
+                    (*frame).width,
+                    (*frame).height,
+                    (*frame).sample_aspect_ratio,
+                    (*frame).colorspace,
+                    (*frame).color_range,
+                )
             };
+
+            anyhow::ensure!(
+                src_w > 0 && src_h > 0 && src_w <= hwf.width && src_h <= hwf.height,
+                "Invalid display dimensions {}x{}: must be > 0 and fit within pool {}x{}",
+                src_w,
+                src_h,
+                hwf.width,
+                hwf.height
+            );
+
+            // ===================
+            // args
+            // ===================
+            let src_args = std::ffi::CString::new(format!(
+                "video_size={}x{}:pix_fmt={}:time_base={}/{}",
+                src_w, src_h, hwf.sw_format as i32, time_base.num, time_base.den
+            ))?;
+            let scale_args = std::ffi::CString::new(format!(
+                "w={}:h={}:format={}:out_range=full",
+                dst_width, dst_height, dst_fmt
+            ))?;
+            let params = av_buffersrc_parameters_alloc();
+            // override src_args
+            (*params).format = hwf.format as i32;
+            (*params).color_range = color_range;
+            (*params).color_space = colorspace;
+            (*params).sample_aspect_ratio = sar;
+            (*params).hw_frames_ctx = av_buffer_ref(hw_frames_ctx);
+            if (*params).hw_frames_ctx.is_null() {
+                anyhow::bail!("av_buffer_ref failed");
+            }
 
             let mut graph = avfilter_graph_alloc();
             if graph.is_null() {
                 anyhow::bail!("avfilter_graph_alloc failed");
             }
 
+            // ===================
+            // src_filter
+            // ===================
             let src_filter = avfilter_get_by_name(c"buffer".as_ptr());
             if src_filter.is_null() {
                 avfilter_graph_free(&mut graph);
                 anyhow::bail!("avfilter_get_by_name('buffer') failed");
             }
             let mut src_ctx: *mut AVFilterContext = ptr::null_mut();
-
-            let src_args = std::ffi::CString::new(format!(
-                "video_size={}x{}:pix_fmt={}:time_base=1/30:pixel_aspect=1/1:colorspace=bt709:range=tv",
-                width,
-                height,
-                AVPixelFormat::AV_PIX_FMT_NV12 as i32,
-            ))?;
-
             let ret = avfilter_graph_create_filter(
                 &mut src_ctx,
                 src_filter,
@@ -58,30 +107,23 @@ impl VaapiScaleFilterGraph {
                 avfilter_graph_free(&mut graph);
                 anyhow::bail!("create buffer src failed: {}", ret);
             }
-
-            let params = av_buffersrc_parameters_alloc();
-            (*params).format = AVPixelFormat::AV_PIX_FMT_VAAPI as i32;
-            (*params).width = width;
-            (*params).height = height;
-            (*params).hw_frames_ctx = av_buffer_ref(hw_frames_ctx);
-            av_buffersrc_parameters_set(src_ctx, params);
-            if !(*params).hw_frames_ctx.is_null() {
-                av_buffer_unref(&mut (*params).hw_frames_ctx);
+            let ret = av_buffersrc_parameters_set(src_ctx, params);
+            if ret < 0 {
+                avfilter_graph_free(&mut graph);
+                anyhow::bail!("av_buffersrc_parameters_set failed: {}", ret);
             }
+            av_buffer_unref(&mut (*params).hw_frames_ctx);
             av_free(params as *mut std::ffi::c_void);
 
+            // ===================
+            // scale_filter
+            // ===================
             let scale_filter = avfilter_get_by_name(c"scale_vaapi".as_ptr());
             if scale_filter.is_null() {
                 avfilter_graph_free(&mut graph);
                 anyhow::bail!("avfilter_get_by_name('scale_vaapi') failed");
             }
             let mut scale_ctx: *mut AVFilterContext = ptr::null_mut();
-
-            let scale_args = std::ffi::CString::new(format!(
-                "w={}:h={}:format=bgra:out_range=full",
-                width, height
-            ))?;
-
             let ret = avfilter_graph_create_filter(
                 &mut scale_ctx,
                 scale_filter,
@@ -95,44 +137,47 @@ impl VaapiScaleFilterGraph {
                 anyhow::bail!("create scale_vaapi failed: {}", ret);
             }
 
+            // ===================
+            // sink_filter
+            // ===================
             let sink_filter = avfilter_get_by_name(c"buffersink".as_ptr());
             if sink_filter.is_null() {
                 avfilter_graph_free(&mut graph);
                 anyhow::bail!("avfilter_get_by_name('buffersink') failed");
             }
-            let mut sink_ctx: *mut AVFilterContext = ptr::null_mut();
-
-            let ret = avfilter_graph_create_filter(
-                &mut sink_ctx,
-                sink_filter,
-                c"out".as_ptr(),
-                ptr::null(),
-                ptr::null_mut(),
-                graph,
+            let sink_ctx = avfilter_graph_alloc_filter(graph, sink_filter, c"out".as_ptr());
+            let fmt = AVPixelFormat::AV_PIX_FMT_VAAPI;
+            let ret = av_opt_set_array(
+                sink_ctx as *mut std::ffi::c_void,
+                c"pixel_formats".as_ptr(), // no AV_OPT_FLAG_RUNTIME_PARAM
+                AV_OPT_SEARCH_CHILDREN,    // search_flags
+                0,                         // start_elem
+                1,                         // nb_elems
+                AVOptionType::AV_OPT_TYPE_PIXEL_FMT,
+                &fmt as *const _ as *const std::ffi::c_void,
             );
             if ret < 0 {
                 avfilter_graph_free(&mut graph);
-                anyhow::bail!("create buffersink failed: {}", ret);
+                if ret == AVERROR_OPTION_NOT_FOUND {
+                    anyhow::bail!("av_opt_set_array failed: AVERROR_OPTION_NOT_FOUND");
+                } else {
+                    anyhow::bail!("av_opt_set_array failed: {}", ret);
+                }
+            }
+            let ret = avfilter_init_str(sink_ctx, std::ptr::null());
+            if ret < 0 {
+                avfilter_graph_free(&mut graph);
+                anyhow::bail!("avfilter_init_str failed: {}", ret);
             }
 
-            let pix_fmts = [
-                AVPixelFormat::AV_PIX_FMT_VAAPI as i32,
-                AVPixelFormat::AV_PIX_FMT_NONE as i32,
-            ];
-            av_opt_set_bin(
-                sink_ctx as *mut std::ffi::c_void,
-                c"pix_fmts".as_ptr(),
-                pix_fmts.as_ptr() as *const u8,
-                (pix_fmts.len() * std::mem::size_of::<i32>()) as i32,
-                0,
-            );
-
+            // ===================
+            // link
+            // ===================
             let ret = avfilter_link(src_ctx, 0, scale_ctx, 0);
             if ret < 0 {
                 avfilter_graph_free(&mut graph);
                 anyhow::bail!("link src->scale failed: {}", ret);
             }
-
             let ret = avfilter_link(scale_ctx, 0, sink_ctx, 0);
             if ret < 0 {
                 avfilter_graph_free(&mut graph);
@@ -142,10 +187,17 @@ impl VaapiScaleFilterGraph {
             let ret = avfilter_graph_config(graph, ptr::null_mut());
             if ret < 0 {
                 avfilter_graph_free(&mut graph);
-                anyhow::bail!("graph config failed: {}", ret);
+                anyhow::bail!("avfilter_graph_config failed: {}", ret);
+            }
+
+            let dst = av_frame_alloc();
+            if dst.is_null() {
+                avfilter_graph_free(&mut graph);
+                anyhow::bail!("av_frame_alloc failed");
             }
 
             Ok(VaapiScaleFilterGraph {
+                dst,
                 graph,
                 src_ctx,
                 sink_ctx,
@@ -153,75 +205,45 @@ impl VaapiScaleFilterGraph {
         }
     }
 
-    /// Converts a VAAPI frame to BGRA via the filter graph.
-    ///
     /// # Safety
-    /// - `vaapi_frame` must be a valid, non-null `*mut AVFrame` with
-    ///   `format == AV_PIX_FMT_VAAPI`, obtained from the decoder queue, and
-    ///   must remain valid for the call. Its `width/height/format/pts` are
-    ///   read.
-    /// - `bgra_frame` must be a valid `&mut *mut AVFrame`. It may be null
-    ///   (a new frame will be allocated with `av_frame_alloc`) or point to a
-    ///   valid `AVFrame`. On success `*bgra_frame` is owned by the caller and
-    ///   must be freed with `av_frame_free`/`av_frame_unref`; on failure it
-    ///   is freed internally.
-    /// - `self` must have been created by `VaapiScaleFilterGraph::new` with matching
-    ///   `width/height` and must not be concurrently accessed. The underlying
-    ///   `AVFilterGraph` must remain valid.
-    pub unsafe fn get_frame(
-        &mut self,
-        vaapi_frame: *mut AVFrame,
-        bgra_frame: &mut *mut AVFrame,
-    ) -> Result<()> {
+    ///
+    /// - `src` must be a live `AVFrame` from `av_frame_alloc()`, with
+    ///   `format == AV_PIX_FMT_VAAPI` and an `hw_frames_ctx` compatible with the
+    ///   graph's. It is not consumed: `AV_BUFFERSRC_FLAG_KEEP_REF` makes buffersrc
+    ///   clone its references, leaving `src` intact and owned by the caller.
+    /// - No concurrent access: neither another thread nor a reentrant Wayland
+    ///   callback on the same thread may modify `src`, the `AVBufferRef` or the
+    ///   `AVHWFramesContext` while the graph is being built. `AVBufferRef`
+    ///   refcounts are atomic; these structs are not.
+    pub unsafe fn convert(&mut self, src: *mut AVFrame) -> anyhow::Result<*const AVFrame> {
         unsafe {
-            if bgra_frame.is_null() {
-                *bgra_frame = av_frame_alloc();
-                if (*bgra_frame).is_null() {
-                    anyhow::bail!("av_frame_alloc failed for VaapiScaleFilterGraph!");
-                }
-            }
+            av_frame_unref(self.dst);
 
-            // debug!(
-            //     "incoming w={} h={} fmt={} pts={} pkt_dts={} best_effort={}",
-            //     (*vaapi_frame).width,
-            //     (*vaapi_frame).height,
-            //     (*vaapi_frame).format,
-            //     (*vaapi_frame).pts,
-            //     (*vaapi_frame).pkt_dts,
-            //     (*vaapi_frame).best_effort_timestamp
-            // );
-
-            let ret = av_buffersrc_add_frame_flags(
-                self.src_ctx,
-                vaapi_frame,
-                AV_BUFFERSRC_FLAG_KEEP_REF as i32,
-            );
+            let ret =
+                av_buffersrc_add_frame_flags(self.src_ctx, src, AV_BUFFERSRC_FLAG_KEEP_REF as i32);
 
             if ret < 0 {
                 anyhow::bail!("buffersrc_add_frame failed: {}", ret);
             }
 
-            let ret = av_buffersink_get_frame(self.sink_ctx, *bgra_frame);
+            let ret = av_buffersink_get_frame(self.sink_ctx, self.dst);
             if ret < 0 {
-                av_frame_free(bgra_frame);
                 if ret == AVERROR(EAGAIN) {
                     anyhow::bail!("VaapiScaleFilterGraph needs more input");
                 }
                 anyhow::bail!("buffersink_get_frame failed: {}", ret);
             }
 
-            Ok(())
+            Ok(self.dst)
         }
     }
 }
 
 impl Drop for VaapiScaleFilterGraph {
     fn drop(&mut self) {
-        if !self.graph.is_null() {
-            unsafe {
-                avfilter_graph_free(&mut self.graph);
-            }
-            debug!("VaapiScaleFilterGraph frred");
+        unsafe {
+            avfilter_graph_free(&mut self.graph);
+            av_frame_free(&mut self.dst);
         }
     }
 }
