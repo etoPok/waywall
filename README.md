@@ -54,12 +54,13 @@ waywall --fps 30 --hwdec vaapi -o eDP-1,DP-3 /path/to/video.mp4
 
 | Flag | Values | Default | Notes |
 |------|--------|---------|-------|
-| `-h, --help`      |                       |                       | Shows help |
-| `-o, --output`    | output name           | all outputs           | For example, in Hyprland, you can see the name of your outputs with `hyprctl monitors` |
-| `--fps`           | target fps            | source frame rate     | Integer between FPS_MIN-FPS_MAX. `target_fps` can have a maximum value equal to the source frame rate |
-| `--hwdec`         | `no` or `vaapi`       | `no`                  | Enables hardware-accelerated decoding. `vaapi` uses the DRM pipeline resolving the compositor render node via VA-API; `no` uses software decoding with EGL/GL rendering. Requires a VA-API capable FFmpeg/driver and `/dev/dri/renderD*` access |
-| `--occlusion`     | `on` or `off`         | `off`                 | Experimental. Pauses rendering while every selected output is occluded. Only available on Hyprland; enabling it on any other compositor makes waywall fail at startup.|
-| `<video_path>`    | file path             | required              | mp4 video path |
+| `-h, --help`      |                           |                       | Shows help |
+| `-o, --output`    | output name               | all outputs           | For example, in Hyprland, you can see the name of your outputs with `hyprctl monitors` |
+| `--fps`           | target fps                | source frame rate     | Integer between FPS_MIN-FPS_MAX. `target_fps` can have a maximum value equal to the source frame rate |
+| `--hwdec`         | `no` or `vaapi`           | `no`                  | Enables hardware-accelerated decoding. `vaapi` uses the DRM pipeline resolving the compositor render node via VA-API; `no` uses software decoding with EGL/GL rendering. Requires a VA-API capable FFmpeg/driver and `/dev/dri/renderD*` access |
+| `--scale`         | `native`, `fit`, `fill`   | `native`              | Scaling policy for the VAAPI/DRM pipeline (`--hwdec vaapi` only). `native` keeps the source resolution, `fit` scales down to fit the output, `fill` scales down to cover it. Never upscales |
+| `--occlusion`     | `on` or `off`             | `off`                 | Experimental. Pauses rendering while every selected output is occluded. Only available on Hyprland; enabling it on any other compositor makes waywall fail at startup.|
+| `<video_path>`    | file path                 | required              | mp4 video path |
 
 ### Output occlusion detection (experimental)
 
