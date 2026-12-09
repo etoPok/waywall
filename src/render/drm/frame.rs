@@ -314,13 +314,13 @@ fn map_drm(
         let map_ret = av_hwframe_map(*dst, src, AV_HWFRAME_MAP_READ as i32);
 
         if map_ret < 0 {
-            av_frame_free(dst);
+            av_frame_unref(*dst);
             anyhow::bail!("av_hwframe_map to DRM_PRIME failed: {}", map_ret);
         }
 
         let desc = (**dst).data[0] as *mut AVDRMFrameDescriptor;
         if desc.is_null() {
-            av_frame_free(dst);
+            av_frame_unref(*dst);
             anyhow::bail!("AVDRMFrameDescriptor is null after map");
         }
 
