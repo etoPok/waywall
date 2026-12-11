@@ -59,13 +59,10 @@ pub fn bootstrap_gl_egl(args: &Args) -> Result<BootstrapOutput> {
         .context("Error in initial roundtrip")?;
 
     filter_outputs_by_name(&mut app.monitors, &args.outputs)?;
-    create_layer_shell_surfaces(&mut app);
 
-    app.wait_dispatch_events(&mut queue, std::time::Duration::from_secs(2), |app| {
-        app.monitors
-            .iter()
-            .all(|m| m.layer_surface_configure.is_some())
-    })?;
+    queue
+        .roundtrip(&mut app)
+        .context("Error in initial roundtrip")?;
 
     if !app
         .monitors
@@ -104,14 +101,10 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
         .context("Error in initial roundtrip")?;
 
     filter_outputs_by_name(&mut app.monitors, &args.outputs)?;
-    create_layer_shell_surfaces(&mut app);
 
-    app.wait_dispatch_events(&mut queue, std::time::Duration::from_secs(2), |app| {
-        app.monitors
-            .iter()
-            .all(|m| m.layer_surface_configure.is_some())
-            && app.wl_conn.main_device.is_some()
-    })?;
+    queue
+        .roundtrip(&mut app)
+        .context("Error in initial roundtrip")?;
 
     if !app
         .monitors
@@ -166,8 +159,8 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
                 p,
                 frame_width as f64,
                 frame_height as f64,
-                monitor.physical_width as f64,
-                monitor.physical_height as f64,
+                monitor.pixel_size.0 as f64,
+                monitor.pixel_size.1 as f64,
             );
             let (dst_width, dst_height) = scaled_dimensions(frame_width, frame_height, f);
             monitor.dst_width = dst_width;
@@ -239,13 +232,17 @@ fn common_connection() -> Result<(App, EventQueue<App>, EventLoop<'static, App>)
     for global in app.wl_conn.globals.contents().clone_list() {
         if global.interface == "wl_output" {
             if global.version >= 4 {
-                let proxy = registry.bind::<wayland_client::protocol::wl_output::WlOutput, _, _>(
-                    global.name,
-                    4,
-                    &app.wl_conn.qh,
-                    (),
-                );
-                app.monitors.push(Monitor::new(proxy, global.name));
+                let wl_output = registry
+                    .bind::<wayland_client::protocol::wl_output::WlOutput, _, _>(
+                        global.name,
+                        global.version.min(
+                            wayland_client::protocol::wl_output::WlOutput::interface().version,
+                        ),
+                        &app.wl_conn.qh,
+                        (),
+                    );
+                app.output_states
+                    .push(crate::app::state::OutputState::new(wl_output, global.name));
             } else {
                 tracing::warn!(
                     "Ignoring wl_output {}: supports version {}, but >= 4 is required",
@@ -401,8 +398,8 @@ fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
             monitor.wl_surface()
         };
 
-        let width = monitor.physical_width as i32;
-        let height = monitor.physical_height as i32;
+        let width = monitor.pixel_size.0 as i32;
+        let height = monitor.pixel_size.1 as i32;
 
         let (egl_surface, egl_window) =
             unsafe { create_egl_surface(egl_display, wl_surface_ptr, egl_config, width, height)? };
@@ -451,11 +448,7 @@ fn filter_outputs_by_name(monitors: &mut Vec<Monitor>, requested_outputs: &[Stri
     if !requested_outputs.is_empty() {
         let invalid_names: Vec<&String> = requested_outputs
             .iter()
-            .filter(|out| {
-                !monitors
-                    .iter()
-                    .any(|m| m.name.as_deref().is_some_and(|name| name == *out))
-            })
+            .filter(|out| !monitors.iter().any(|m| &m.name == *out))
             .collect();
 
         if !invalid_names.is_empty() {
@@ -465,11 +458,7 @@ fn filter_outputs_by_name(monitors: &mut Vec<Monitor>, requested_outputs: &[Stri
             );
         }
 
-        monitors.retain(|m| {
-            m.name
-                .as_deref()
-                .is_some_and(|name| requested_outputs.iter().any(|out| out == name))
-        });
+        monitors.retain(|m| requested_outputs.iter().any(|out| out == &m.name));
     }
 
     if monitors.is_empty() {
@@ -481,34 +470,4 @@ fn filter_outputs_by_name(monitors: &mut Vec<Monitor>, requested_outputs: &[Stri
     }
 
     Ok(())
-}
-
-fn create_layer_shell_surfaces(app: &mut App) {
-    let (compositor, layer_shell, viewporter) = (
-        &app.wl_conn.compositor,
-        &app.wl_conn.layer_shell,
-        app.wl_conn.viewporter.as_ref(),
-    );
-
-    for monitor in app.monitors.iter_mut() {
-        if monitor.physical_width == 0 || monitor.physical_height == 0 {
-            warn!("Output dimensions not detected, using 1920x1080 as fallback");
-            monitor.physical_width = 1920;
-            monitor.physical_height = 1080;
-        }
-
-        let (surface, layer_surface) = crate::wayland::surfaces::create_surface(
-            compositor,
-            &monitor.proxy,
-            layer_shell,
-            &app.wl_conn.qh,
-        );
-
-        if let Some(vp) = viewporter {
-            monitor.viewport = Some(vp.get_viewport(&surface, &app.wl_conn.qh, ()));
-        }
-
-        monitor.surface = Some(surface);
-        monitor.layer_surface = Some(layer_surface);
-    }
 }

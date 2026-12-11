@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Context;
 use calloop::{LoopHandle, LoopSignal};
 use wayland_backend::client::ObjectId;
 use wayland_client::Proxy;
@@ -17,17 +16,34 @@ use crate::video::frame_queue::FrameQueue;
 use crate::video::timing::Timing;
 use crate::wayland::connection::WlConnection;
 
+pub struct OutputState {
+    pub wl_output: WlOutput,
+    pub global_name: u32,
+    pub name: Option<String>,
+    pub pixel_size: Option<(u32, u32)>,
+}
+
+impl OutputState {
+    pub fn new(wl_output: WlOutput, global_name: u32) -> Self {
+        Self {
+            wl_output,
+            global_name,
+            name: None,
+            pixel_size: None,
+        }
+    }
+}
+
 pub struct Monitor {
     pub proxy: WlOutput,
     pub global_name: u32,
-    pub name: Option<String>,
+    pub name: String,
     pub surface: Option<WlSurface>,
     pub layer_surface: Option<ZwlrLayerSurfaceV1>,
     pub viewport: Option<WpViewport>,
     pub layer_surface_configure: Option<(u32, u32)>,
 
-    pub physical_width: u32,
-    pub physical_height: u32,
+    pub pixel_size: (u32, u32),
 
     pub dst_width: i32,
     pub dst_height: i32,
@@ -36,17 +52,16 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn new(proxy: WlOutput, global_name: u32) -> Self {
+    pub fn new(proxy: WlOutput, global_name: u32, name: String, pixel_size: (u32, u32)) -> Self {
         Self {
             proxy,
             global_name,
-            name: None,
+            name,
+            pixel_size,
             surface: None,
             layer_surface: None,
             viewport: None,
             layer_surface_configure: None,
-            physical_width: 0,
-            physical_height: 0,
             dst_width: 0,
             dst_height: 0,
             occluded: false,
@@ -78,10 +93,7 @@ impl Drop for Monitor {
 }
 
 fn set_monitor_occluded(monitors: &mut [Monitor], output: &str, occluded: bool) -> bool {
-    match monitors
-        .iter_mut()
-        .find(|m| m.name.as_deref() == Some(output))
-    {
+    match monitors.iter_mut().find(|m| m.name == output) {
         Some(m) => {
             m.occluded = occluded;
             true
@@ -114,6 +126,7 @@ impl OcclusionRuntime {
 pub struct App {
     pub wl_conn: WlConnection,
 
+    pub output_states: Vec<OutputState>,
     pub monitors: Vec<Monitor>,
     pub main_loop_signal: Option<LoopSignal>,
 
@@ -151,6 +164,7 @@ impl App {
             wl_conn,
             decoder,
             timing,
+            output_states: Vec::new(),
             monitors: Vec::new(),
             wl_buffer_manager: None,
             vaapi_scale_filter_graphs: HashMap::default(),
@@ -178,82 +192,6 @@ impl App {
     /// Outputs that are not bound are ignored.
     pub fn set_output_occluded(&mut self, output: &str, occluded: bool) {
         set_monitor_occluded(&mut self.monitors, output, occluded);
-    }
-
-    pub fn wait_dispatch_events<F>(
-        &mut self,
-        queue: &mut wayland_client::EventQueue<crate::app::state::App>,
-        timeout: std::time::Duration,
-        mut is_finished: F,
-    ) -> anyhow::Result<()>
-    where
-        F: FnMut(&crate::app::state::App) -> bool,
-    {
-        let deadline = std::time::Instant::now() + timeout;
-
-        queue
-            .flush()
-            .context("Error flushing pending outgoing events")?;
-
-        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-
-        while !is_finished(self) {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-
-            let read_guard = match queue.prepare_read() {
-                Some(guard) => guard,
-                None => {
-                    queue
-                        .dispatch_pending(self)
-                        .context("Error in dispatch_pending")?;
-                    continue;
-                }
-            };
-
-            // connection_fd() returns a BorrowedFd, which implements AsFd for nix.
-            let fd = read_guard.connection_fd();
-            let mut poll_fd = PollFd::new(fd, PollFlags::POLLIN);
-
-            match poll(
-                std::slice::from_mut(&mut poll_fd),
-                PollTimeout::try_from(remaining).unwrap_or(PollTimeout::MAX),
-            ) {
-                std::result::Result::Ok(0) => {
-                    continue;
-                }
-                std::result::Result::Ok(_) => {
-                    // Events are ready. Verify that the POLLIN flag is set (for safety).
-                    let revents = poll_fd.revents().unwrap_or_else(PollFlags::empty);
-                    if revents.contains(PollFlags::POLLIN) {
-                        match read_guard.read() {
-                            std::result::Result::Ok(_) => {}
-                            Err(wayland_backend::client::WaylandError::Io(e))
-                                if e.kind() == std::io::ErrorKind::WouldBlock =>
-                            {
-                                // "Spurious wakeup": the kernel woke the thread but there is no real data yet. Safe to ignore.
-                            }
-                            Err(e) => anyhow::bail!("Error reading Wayland events: {}", e),
-                        }
-                    }
-                }
-                Err(nix::errno::Errno::EINTR) => {
-                    // possible interrupt due to a system signal
-                    continue;
-                }
-                Err(e) => {
-                    anyhow::bail!("Error in Wayland poll: {}", e);
-                }
-            }
-
-            queue
-                .dispatch_pending(self)
-                .context("Error in dispatch_pending after reading")?;
-        }
-
-        Ok(())
     }
 
     pub fn stop_main_loop(&self) {

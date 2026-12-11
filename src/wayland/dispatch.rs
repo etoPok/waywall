@@ -1,7 +1,7 @@
 use tracing::{debug, error, warn};
 use wayland_backend::client::ObjectId;
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     globals::GlobalListContents,
     protocol::{
         wl_buffer::{self, WlBuffer},
@@ -9,7 +9,7 @@ use wayland_client::{
         wl_compositor::WlCompositor,
         wl_output::{self, WlOutput},
         wl_region::WlRegion,
-        wl_registry::WlRegistry,
+        wl_registry,
         wl_seat::WlSeat,
         wl_surface::WlSurface,
     },
@@ -28,7 +28,7 @@ use wayland_protocols::wp::{
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 
-use crate::app::state::App;
+use crate::app::state::{App, Monitor, OutputState};
 
 delegate_noop!(App: ignore WlSurface);
 delegate_noop!(App: ignore WlCompositor);
@@ -39,15 +39,62 @@ delegate_noop!(App: ignore WpViewport);
 delegate_noop!(App: ignore ZwpLinuxDmabufV1);
 delegate_noop!(App: ignore WlRegion);
 
-impl Dispatch<WlRegistry, GlobalListContents> for App {
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
     fn event(
-        _state: &mut App,
-        _proxy: &WlRegistry,
-        _event: <WlRegistry as Proxy>::Event,
+        state: &mut App,
+        proxy: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
         _data: &GlobalListContents,
         _conn: &Connection,
         _qh: &QueueHandle<App>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                if interface == "wl_output"
+                    && version >= 4
+                    && !state.monitors.iter().any(|m| m.global_name == name)
+                {
+                    let wl_output = proxy.bind::<wl_output::WlOutput, _, _>(
+                        name,
+                        version.min(wl_output::WlOutput::interface().version),
+                        &state.wl_conn.qh,
+                        (),
+                    );
+                    state.output_states.push(OutputState::new(wl_output, name));
+                    tracing::info!("Bound WlOutput: name={name}, version={version}");
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(idx) = state
+                    .output_states
+                    .iter()
+                    .position(|pm| pm.global_name == name)
+                {
+                    state.output_states[idx].wl_output.release();
+                    state.output_states.swap_remove(idx);
+                }
+
+                if let Some(idx) = state.monitors.iter().position(|m| m.global_name == name) {
+                    let m = &state.monitors[idx];
+                    if let Some(viewport) = m.viewport.as_ref() {
+                        viewport.destroy();
+                    }
+                    if let Some(surface) = m.surface.as_ref() {
+                        surface.destroy();
+                    }
+                    if let Some(layer_surface) = m.layer_surface.as_ref() {
+                        layer_surface.destroy();
+                    }
+                    tracing::info!("WlOutput {} removed", m.name);
+                    state.monitors.swap_remove(idx);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -60,23 +107,78 @@ impl Dispatch<WlOutput, ()> for App {
         _conn: &Connection,
         _qh: &QueueHandle<App>,
     ) {
-        if let Some(monitor) = state
-            .monitors
+        let os = match state
+            .output_states
             .iter_mut()
-            .find(|o| o.proxy.id() == proxy.id())
+            .find(|p| p.wl_output.id() == proxy.id())
         {
-            match event {
-                wl_output::Event::Mode { width, height, .. } => {
-                    monitor.physical_width = width as u32;
-                    monitor.physical_height = height as u32;
-                    debug!("Output {} detected: {}x{}", proxy.id(), width, height);
+            Some(p) => p,
+            None => return,
+        };
+        match event {
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } => {
+                if let WEnum::Value(f) = flags
+                    && f.contains(wayland_client::protocol::wl_output::Mode::Current)
+                {
+                    os.pixel_size = Some((width as u32, height as u32));
+                    debug!(
+                        "WlOutput {} mode: pixel_size {}x{}",
+                        os.global_name,
+                        os.pixel_size.as_ref().unwrap().0,
+                        os.pixel_size.as_ref().unwrap().1
+                    );
                 }
-                wl_output::Event::Name { name } => {
-                    debug!("Output {} detected", name);
-                    monitor.name = Some(name);
-                }
-                _ => {}
             }
+            wl_output::Event::Name { name } => {
+                debug!("WlOutput {} name: name={name}", os.global_name);
+                os.name = Some(name);
+            }
+            wl_output::Event::Done => {
+                if let Some(m) = state
+                    .monitors
+                    .iter_mut()
+                    .find(|m| m.proxy.id() == proxy.id() && m.global_name == os.global_name)
+                {
+                    if let Some(pixel_size) = os.pixel_size {
+                        m.pixel_size = pixel_size;
+                    }
+                    if let Some(name) = os.name.as_ref() {
+                        m.name = name.clone();
+                    }
+                } else {
+                    if os.name.is_none() || os.pixel_size.is_none() {
+                        tracing::warn!(
+                            "WlOutput {} Done: incomplete state, waiting for more events...",
+                            os.global_name
+                        );
+                        return;
+                    }
+                    let mut m = Monitor::new(
+                        proxy.clone(),
+                        os.global_name,
+                        os.name.as_ref().unwrap().clone(),
+                        os.pixel_size.unwrap(),
+                    );
+                    let (wl_surface, zwlr_layer_surface) = crate::wayland::surfaces::create_surface(
+                        &state.wl_conn.compositor,
+                        &m.proxy,
+                        &state.wl_conn.layer_shell,
+                        &state.wl_conn.qh,
+                    );
+                    if let Some(vp) = state.wl_conn.viewporter.as_ref() {
+                        m.viewport = Some(vp.get_viewport(&wl_surface, &state.wl_conn.qh, ()));
+                    }
+                    m.surface = Some(wl_surface);
+                    m.layer_surface = Some(zwlr_layer_surface);
+                    state.monitors.push(m);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -111,8 +213,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
                         vp.set_destination(width as i32, height as i32);
 
                         debug!(
-                            "Render target: ( output: {}x{}, logical: {}x{} )",
-                            monitor.physical_width, monitor.physical_height, width, height
+                            "ZwlrLayerSurfaceV1 configure for WlOutput {}: logical_size {}x{} ",
+                            monitor.name, width, height
                         );
                     }
 
