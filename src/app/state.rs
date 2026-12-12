@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyhow::Context;
 use calloop::{LoopHandle, LoopSignal};
 use wayland_backend::client::ObjectId;
 use wayland_client::Proxy;
@@ -9,6 +10,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 
 use crate::render::drm::frame::WlBufferManager;
+use crate::render::drm::scale::ScalePolicy;
 use crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph;
 use crate::render::state::{GlContext, RenderState};
 use crate::video::decoder::Decoder;
@@ -35,7 +37,7 @@ impl OutputState {
 }
 
 pub struct Monitor {
-    pub proxy: WlOutput,
+    pub wl_output: WlOutput,
     pub global_name: u32,
     pub name: String,
     pub surface: Option<WlSurface>,
@@ -52,9 +54,14 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn new(proxy: WlOutput, global_name: u32, name: String, pixel_size: (u32, u32)) -> Self {
+    pub fn new(
+        wl_output: WlOutput,
+        global_name: u32,
+        name: String,
+        pixel_size: (u32, u32),
+    ) -> Self {
         Self {
-            proxy,
+            wl_output,
             global_name,
             name,
             pixel_size,
@@ -88,7 +95,7 @@ impl Drop for Monitor {
         if let Some(vp) = self.viewport.take() {
             vp.destroy();
         }
-        self.proxy.release();
+        self.wl_output.release();
     }
 }
 
@@ -136,7 +143,10 @@ pub struct App {
     /// Present only when output occlusion detection is enabled.
     pub occlusion: Option<OcclusionRuntime>,
 
+    /// runtime args
     pub use_hwdec: bool,
+    pub scale_policy: ScalePolicy,
+    requested_outputs: Vec<String>,
 
     pub render_states: HashMap<ObjectId, RenderState>,
 
@@ -156,14 +166,22 @@ pub struct App {
     pub dropped_frames: u64,
     pub skipped_frames_unhandled_wl_callback: u64,
     pub frames_per_stats_sample: u64,
+
+    pub error: Option<anyhow::Error>,
 }
 
 impl App {
-    pub fn new(wl_conn: WlConnection, decoder: Decoder, timing: Timing) -> Self {
+    pub fn new(
+        wl_conn: WlConnection,
+        decoder: Decoder,
+        timing: Timing,
+        requested_outputs: &[String],
+    ) -> Self {
         Self {
             wl_conn,
             decoder,
             timing,
+            requested_outputs: requested_outputs.to_vec(),
             output_states: Vec::new(),
             monitors: Vec::new(),
             wl_buffer_manager: None,
@@ -171,6 +189,7 @@ impl App {
             main_loop_signal: None,
             occlusion: None,
             use_hwdec: false,
+            scale_policy: ScalePolicy::Native,
             render_states: HashMap::default(),
             frame_queue: Arc::new(FrameQueue::new()),
             gl_ctx: None,
@@ -179,7 +198,12 @@ impl App {
             dropped_frames: 0,
             skipped_frames_unhandled_wl_callback: 0,
             frames_per_stats_sample: 0,
+            error: None,
         }
+    }
+
+    pub fn requested_outputs(&self) -> &[String] {
+        self.requested_outputs.as_slice()
     }
 
     /// True when every bound output is occluded.
@@ -192,6 +216,106 @@ impl App {
     /// Outputs that are not bound are ignored.
     pub fn set_output_occluded(&mut self, output: &str, occluded: bool) {
         set_monitor_occluded(&mut self.monitors, output, occluded);
+    }
+
+    pub fn set_output_dst_size_and_create_graphs(
+        &mut self,
+        scale_policy: ScalePolicy,
+    ) -> anyhow::Result<()> {
+        let frame = self
+            .frame_queue
+            .try_get_read_slot()
+            .context("Frame not available for set ScalePolicy")?;
+        let (frame_width, frame_height) = unsafe { ((*frame).width, (*frame).height) };
+        let hw_frames_ctx = match self.decoder.hw_frames_ctx() {
+            Some(hwf) => hwf,
+            None => anyhow::bail!("hw_frames_ctx not initialized"),
+        };
+
+        self.scale_policy = scale_policy;
+
+        for monitor in self.monitors.iter_mut() {
+            let f = crate::render::drm::scale::scale_factor(
+                scale_policy,
+                frame_width as f64,
+                frame_height as f64,
+                monitor.pixel_size.0 as f64,
+                monitor.pixel_size.1 as f64,
+            );
+            let (dst_width, dst_height) =
+                crate::render::drm::scale::scaled_dimensions(frame_width, frame_height, f);
+            monitor.dst_width = dst_width;
+            monitor.dst_height = dst_height;
+
+            if let std::collections::hash_map::Entry::Vacant(entry) = self
+                .vaapi_scale_filter_graphs
+                .entry((monitor.dst_width * monitor.dst_height) as i64)
+            {
+                let graph = unsafe {
+                    crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph::create(
+                        hw_frames_ctx.as_ptr(),
+                        frame,
+                        self.decoder.time_base,
+                        monitor.dst_width,
+                        monitor.dst_height,
+                        "bgra",
+                    )
+                }
+                .context("Failed to create VaapiScaleFilterGraph")?;
+
+                tracing::info!(
+                    "VaapiScaleFilterGraph created: dst_w={} dst_h={}",
+                    monitor.dst_width,
+                    monitor.dst_height
+                );
+                entry.insert(graph);
+
+                let wl_buffer_manager = self.wl_buffer_manager.as_mut().unwrap();
+                wl_buffer_manager.set_max_wbs_count(wl_buffer_manager.max_wbs_count() + 2);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn bind_all_global_list_wl_output(&mut self) {
+        let registry = self.wl_conn.globals.registry();
+        for global in self.wl_conn.globals.contents().clone_list() {
+            if global.interface == "wl_output" {
+                if global.version >= 4 {
+                    let wl_output = registry
+                        .bind::<wayland_client::protocol::wl_output::WlOutput, _, _>(
+                            global.name,
+                            global.version.min(
+                                wayland_client::protocol::wl_output::WlOutput::interface().version,
+                            ),
+                            &self.wl_conn.qh,
+                            (),
+                        );
+                    self.output_states
+                        .push(crate::app::state::OutputState::new(wl_output, global.name));
+                } else {
+                    tracing::warn!(
+                        "Ignoring wl_output {}: supports version {}, but >= 4 is required",
+                        global.name,
+                        global.version
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn remove_graph_if_unused(&mut self, resolution: i64) {
+        if !self.use_hwdec || self.wl_buffer_manager.is_none() {
+            return;
+        }
+
+        if !self
+            .monitors
+            .iter()
+            .any(|o| ((o.dst_width * o.dst_height) as i64) == resolution)
+        {
+            self.vaapi_scale_filter_graphs.remove(&resolution);
+        }
     }
 
     pub fn stop_main_loop(&self) {

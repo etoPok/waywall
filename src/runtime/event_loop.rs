@@ -182,6 +182,11 @@ pub fn pacer_tick<F>(app: &mut App, on_frame: &F) -> TimeoutAction
 where
     F: Fn(&mut App, *mut AVFrame) + 'static,
 {
+    if let Some(e) = app.error.as_ref() {
+        tracing::error!("{e:#}");
+        app.stop_main_loop();
+    }
+
     loop {
         let frame = match app.frame_queue.try_get_read_slot() {
             Some(f) => f,
@@ -208,6 +213,11 @@ pub fn pacer_tick_occluded<F>(app: &mut App, on_frame: &F) -> TimeoutAction
 where
     F: Fn(&mut App, *mut AVFrame) + 'static,
 {
+    if let Some(e) = app.error.as_ref() {
+        tracing::error!("{e:#}");
+        app.stop_main_loop();
+    }
+
     if app.all_outputs_occluded() {
         app.timing.pause();
         if let Some(occlusion) = app.occlusion.as_mut() {
@@ -272,7 +282,7 @@ where
                 continue;
             }
 
-            let monitor_proxy_id = monitor.proxy.id();
+            let monitor_proxy_id = monitor.wl_output.id();
             let rs = if let Some(rs) = app.render_states.get_mut(&monitor_proxy_id) {
                 rs
             } else {

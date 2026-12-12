@@ -2,20 +2,19 @@ use std::ffi::CString;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use calloop::EventLoop;
 use calloop::ping::{self, PingSource};
 use tracing::{debug, warn};
 use wayland_client::{EventQueue, Proxy};
 
-use super::state::{App, Monitor};
+use super::state::App;
 use crate::cli::args::Args;
 use crate::compositor::{
     AnyCompositor, CompositorChannel, CompositorEventReader, OutputStatusChange, ReadEvent,
     hyprland::Hyprland,
 };
 use crate::render::drm::node::render_node_from_main_device;
-use crate::render::drm::scale::{scale_factor, scaled_dimensions};
 use crate::render::egl::{
     create_egl_ctx, create_egl_surface, eglDestroyContext, eglDestroySurface, eglMakeCurrent,
     eglSwapInterval, init_egl_display, wl_egl_window_destroy,
@@ -49,27 +48,25 @@ pub fn bootstrap(args: &Args) -> Result<BootstrapOutput> {
 }
 
 pub fn bootstrap_gl_egl(args: &Args) -> Result<BootstrapOutput> {
-    let (mut app, mut queue, event_loop) = common_connection()?;
+    let (mut app, mut queue, event_loop) =
+        common_connection(args.use_hwdec, args.scale_policy, &args.outputs)?;
+    app.bind_all_global_list_wl_output();
     let compositor = setup_compositor(args, &mut app, &event_loop)?;
 
-    app.use_hwdec = args.use_hwdec;
+    // Dispatch events for the required bindings
+    queue.roundtrip(&mut app)?;
 
-    queue
-        .roundtrip(&mut app)
-        .context("Error in initial roundtrip")?;
-
-    filter_outputs_by_name(&mut app.monitors, &args.outputs)?;
-
-    queue
-        .roundtrip(&mut app)
-        .context("Error in initial roundtrip")?;
+    // Dispatch ZwlrLayerSurfaceV1 events
+    queue.roundtrip(&mut app)?;
 
     if !app
         .monitors
         .iter()
         .all(|m| m.layer_surface_configure.is_some())
     {
-        bail!("Compositor did not send zwl_layer_surface_v1.configure within waiting time.");
+        anyhow::bail!(
+            "Compositor did not send zwl_layer_surface_v1.configure within waiting time."
+        );
     }
 
     initialize_gl_egl(&mut app)?;
@@ -89,39 +86,21 @@ pub fn bootstrap_gl_egl(args: &Args) -> Result<BootstrapOutput> {
 }
 
 pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
-    let (mut app, mut queue, event_loop) = common_connection()?;
+    let (mut app, mut queue, event_loop) =
+        common_connection(args.use_hwdec, args.scale_policy, &args.outputs)?;
     let compositor = setup_compositor(args, &mut app, &event_loop)?;
     app.wl_conn.bind_zwp_linux_dmabuf_v1()?;
     let feedback = app.wl_conn.get_default_feedback()?;
 
-    app.use_hwdec = args.use_hwdec;
-
-    queue
-        .roundtrip(&mut app)
-        .context("Error in initial roundtrip")?;
-
-    filter_outputs_by_name(&mut app.monitors, &args.outputs)?;
-
-    queue
-        .roundtrip(&mut app)
-        .context("Error in initial roundtrip")?;
-
-    if !app
-        .monitors
-        .iter()
-        .all(|m| m.layer_surface_configure.is_some())
-    {
-        feedback.destroy();
-        bail!("Compositor did not send zwl_layer_surface_v1.configure within waiting time.");
-    }
+    // Dispatch events for the required bindings and the dmabuf device
+    queue.roundtrip(&mut app)?;
 
     if app.wl_conn.main_device.is_none() {
         feedback.destroy();
-        bail!(
+        anyhow::bail!(
             "Compositor did not send zwp_linux_dmabuf_feedback_v1.main_device within waiting time."
         );
     }
-
     feedback.destroy();
 
     let render_node = if args.use_hwdec {
@@ -133,79 +112,55 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
         None
     };
 
-    let video_path = canonicalize_video_path(&args.video_path)?;
-    let (ping_source, error_ping_source) = start_decoder(&mut app, &video_path, render_node)?;
-    configure_timing(&app.decoder, &mut app.timing, args.fps);
-
+    // Start the decoder before binding outputs so the WlOutput Done handler can
+    // create the VaapiScaleFilterGraphs once hw_frames_ctx is available.
+    let (ping_source, error_ping_source) = start_decoder(
+        &mut app,
+        &canonicalize_video_path(&args.video_path)?,
+        render_node,
+    )?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while (app.frame_queue.is_empty() || app.decoder.hw_frames_ctx().is_none())
         && std::time::Instant::now() < deadline
     {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-
-    if !app.frame_queue.is_empty()
-        && let Some(hw_frames_ctx) = app.decoder.hw_frames_ctx()
-    {
-        let p = args.scale_policy;
-        let frame = app
-            .frame_queue
-            .try_get_read_slot()
-            .context("frame not available for set ScalePolicy")?;
-        let (frame_width, frame_height) = unsafe { ((*frame).width, (*frame).height) };
-
-        for monitor in app.monitors.iter_mut() {
-            let f = scale_factor(
-                p,
-                frame_width as f64,
-                frame_height as f64,
-                monitor.pixel_size.0 as f64,
-                monitor.pixel_size.1 as f64,
-            );
-            let (dst_width, dst_height) = scaled_dimensions(frame_width, frame_height, f);
-            monitor.dst_width = dst_width;
-            monitor.dst_height = dst_height;
-
-            if let std::collections::hash_map::Entry::Vacant(entry) = app
-                .vaapi_scale_filter_graphs
-                .entry((monitor.dst_width * monitor.dst_height) as i64)
-            {
-                let graph = unsafe {
-                    crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph::create(
-                        hw_frames_ctx.as_ptr(),
-                        frame,
-                        app.decoder.time_base,
-                        monitor.dst_width,
-                        monitor.dst_height,
-                        "bgra",
-                    )
-                }
-                .context("Failed to create VaapiScaleFilterGraph")?;
-
-                tracing::info!(
-                    "VaapiScaleFilterGraph created: dst_w={} dst_h={}",
-                    monitor.dst_width,
-                    monitor.dst_height
-                );
-                entry.insert(graph);
-            }
-        }
-
-        // Groups identical resolutions so that render_drm_frame reuses
-        // a single WlBufferState per contiguous group.
-        app.monitors
-            .sort_by_key(|m| (m.dst_width * m.dst_height) as i64);
-
-        app.wl_buffer_manager = Some(crate::render::drm::frame::WlBufferManager::new(
-            app.wl_conn.qh.clone(),
-            app.wl_conn.dmabuf.as_ref().unwrap().clone(),
-            app.vaapi_scale_filter_graphs.len() * 3,
-        ));
-    } else {
+    if app.frame_queue.is_empty() || app.decoder.hw_frames_ctx().is_none() {
         anyhow::bail!(
-            "Failed to create VaapiScaleFilterGraph: hw_frames_ctx not initialized in time"
-        )
+            "Cannot create VaapiScaleFilterGraph for resolution: hw_frames_ctx not initialized"
+        );
     }
+    app.wl_buffer_manager = Some(crate::render::drm::frame::WlBufferManager::new(
+        app.wl_conn.qh.clone(),
+        app.wl_conn.dmabuf.as_ref().unwrap().clone(),
+        0,
+    ));
+
+    app.bind_all_global_list_wl_output();
+    // Dispatch WlOutput events
+    queue.roundtrip(&mut app)?;
+    if let Some(e) = app.error.as_ref() {
+        anyhow::bail!("{e:#}")
+    }
+
+    // Dispatch ZwlrLayerSurfaceV1 events
+    queue.roundtrip(&mut app)?;
+    if !app
+        .monitors
+        .iter()
+        .all(|m| m.layer_surface_configure.is_some())
+    {
+        anyhow::bail!(
+            "Compositor did not send zwl_layer_surface_v1.configure within waiting time."
+        );
+    }
+
+    // Groups identical resolutions so that render_drm_frame reuses
+    // a single WlBufferState per contiguous group.
+    app.monitors
+        .sort_by_key(|m| (m.dst_width * m.dst_height) as i64);
+
+    configure_timing(&app.decoder, &mut app.timing, args.fps);
 
     Ok(BootstrapOutput {
         app,
@@ -217,7 +172,11 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     })
 }
 
-fn common_connection() -> Result<(App, EventQueue<App>, EventLoop<'static, App>)> {
+fn common_connection(
+    use_hwdec: bool,
+    scale_policy: crate::render::drm::scale::ScalePolicy,
+    requested_outputs: &[String],
+) -> Result<(App, EventQueue<App>, EventLoop<'static, App>)> {
     let (conn, globals, queue) = WlConnection::connect()?;
     let (wl_compositor, layer_shell) =
         WlConnection::bind_required_protocol_extensions(&globals, &queue)?;
@@ -227,31 +186,9 @@ fn common_connection() -> Result<(App, EventQueue<App>, EventLoop<'static, App>)
     let event_loop: EventLoop<'static, App> =
         EventLoop::try_new().context("Error creating event loop")?;
 
-    let mut app = App::new(wl_conn, Decoder::new(), Timing::new());
-    let registry = app.wl_conn.globals.registry();
-    for global in app.wl_conn.globals.contents().clone_list() {
-        if global.interface == "wl_output" {
-            if global.version >= 4 {
-                let wl_output = registry
-                    .bind::<wayland_client::protocol::wl_output::WlOutput, _, _>(
-                        global.name,
-                        global.version.min(
-                            wayland_client::protocol::wl_output::WlOutput::interface().version,
-                        ),
-                        &app.wl_conn.qh,
-                        (),
-                    );
-                app.output_states
-                    .push(crate::app::state::OutputState::new(wl_output, global.name));
-            } else {
-                tracing::warn!(
-                    "Ignoring wl_output {}: supports version {}, but >= 4 is required",
-                    global.name,
-                    global.version
-                );
-            }
-        }
-    }
+    let mut app = App::new(wl_conn, Decoder::new(), Timing::new(), requested_outputs);
+    app.use_hwdec = use_hwdec;
+    app.scale_policy = scale_policy;
 
     Ok((app, queue, event_loop))
 }
@@ -353,7 +290,7 @@ fn configure_timing(decoder: &Decoder, timing: &mut Timing, fps: Option<u64>) {
 fn canonicalize_video_path(video_path: &str) -> Result<String> {
     let path = Path::new(video_path);
     if !path.exists() {
-        bail!("Video path does not exist: {}", video_path);
+        anyhow::bail!("Video path does not exist: {}", video_path);
     }
 
     Ok(path
@@ -393,7 +330,7 @@ fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
 
     for monitor in app.monitors.iter() {
         let wl_surface_ptr = if monitor.wl_surface().is_null() {
-            bail!("Could not obtain the native pointer of the wl_surface");
+            anyhow::bail!("Could not obtain the native pointer of the wl_surface");
         } else {
             monitor.wl_surface()
         };
@@ -413,7 +350,7 @@ fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
                     wl_egl_window_destroy(egl_window);
                     eglDestroySurface(egl_display, egl_surface);
                     eglDestroyContext(egl_display, egl_ctx);
-                    bail!("eglMakeCurrent failed");
+                    anyhow::bail!("eglMakeCurrent failed");
                 }
                 eglSwapInterval(egl_display, 0);
             }
@@ -421,7 +358,7 @@ fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
         }
 
         app.render_states.insert(
-            monitor.proxy.id(),
+            monitor.wl_output.id(),
             RenderState::new(
                 egl_display,
                 egl_surface,
@@ -440,34 +377,6 @@ fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
     debug!("OpenGL functions loaded successfully");
 
     app.gl_ctx = Some(GlContext::new(egl_display, egl_ctx));
-
-    Ok(())
-}
-
-fn filter_outputs_by_name(monitors: &mut Vec<Monitor>, requested_outputs: &[String]) -> Result<()> {
-    if !requested_outputs.is_empty() {
-        let invalid_names: Vec<&String> = requested_outputs
-            .iter()
-            .filter(|out| !monitors.iter().any(|m| &m.name == *out))
-            .collect();
-
-        if !invalid_names.is_empty() {
-            anyhow::bail!(
-                "The following output names do not exist: {:?}",
-                invalid_names
-            );
-        }
-
-        monitors.retain(|m| requested_outputs.iter().any(|out| out == &m.name));
-    }
-
-    if monitors.is_empty() {
-        anyhow::bail!(
-            "No outputs detected. Make sure output names match. \
-             Requested: {:?}",
-            requested_outputs
-        );
-    }
 
     Ok(())
 }

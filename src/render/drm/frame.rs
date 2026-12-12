@@ -114,6 +114,28 @@ impl WlBufferManager {
         self.wbs.as_slice()
     }
 
+    /// Raise the maximum number of `WlBufferState`s that may be used.
+    ///
+    /// The new maximum is applied only when it is greater than the current
+    /// number of slots in `wbs`; otherwise the call is ignored. Callers raise
+    /// the cap in steps as new `VaapiScaleFilterGraph`s are created.
+    ///
+    /// # Note
+    ///
+    /// Slots are appended lazily and are never removed from `wbs`, so the
+    /// vector keeps its length for the rest of the program's lifetime. If all
+    /// available slots are used, `wbs.len()` stays at the largest maximum ever
+    /// applied, even after the corresponding graphs are removed. Lowering the
+    /// maximum cannot shrink the vector, so this method is only called to
+    /// increase it.
+    pub fn set_max_wbs_count(&mut self, new_max: usize) {
+        if new_max <= self.wbs.len() {
+            return;
+        }
+
+        self.max_wbs_count = new_max;
+    }
+
     fn try_get_next_buffer_idx(&self) -> Option<usize> {
         if self.used_wbs < self.max_wbs_count && self.wbs.len() == self.used_wbs {
             return Some(self.wbs.len());

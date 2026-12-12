@@ -665,6 +665,7 @@ mod tests {
             wl_conn,
             crate::video::decoder::Decoder::new(),
             crate::video::timing::Timing::new(),
+            &[],
         );
         app.occlusion = Some(crate::app::state::OcclusionRuntime::new(loop_handle));
         Ok(app)

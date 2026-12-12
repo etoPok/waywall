@@ -194,7 +194,7 @@ where
                 continue;
             }
 
-            let monitor_proxy_id = monitor.proxy.id();
+            let monitor_proxy_id = monitor.wl_output.id();
             let rs = if let Some(rs) = app.render_states.get_mut(&monitor_proxy_id) {
                 rs
             } else {
