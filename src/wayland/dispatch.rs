@@ -28,7 +28,7 @@ use wayland_protocols::wp::{
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 
-use crate::app::state::{App, Monitor, OutputState};
+use crate::app::state::{App, Output, OutputState};
 
 delegate_noop!(App: ignore WlSurface);
 delegate_noop!(App: ignore WlCompositor);
@@ -56,7 +56,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
             } => {
                 if interface == "wl_output"
                     && version >= 4
-                    && !state.monitors.iter().any(|m| m.global_name == name)
+                    && !state.outputs.iter().any(|o| o.global_name == name)
                 {
                     let wl_output = proxy.bind::<wl_output::WlOutput, _, _>(
                         name,
@@ -72,27 +72,26 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
                 if let Some(idx) = state
                     .output_states
                     .iter()
-                    .position(|pm| pm.global_name == name)
+                    .position(|os| os.global_name == name)
                 {
                     state.output_states[idx].wl_output.release();
                     state.output_states.swap_remove(idx);
                 }
 
-                if let Some(idx) = state.monitors.iter().position(|m| m.global_name == name) {
-                    let m = &state.monitors[idx];
-
-                    if let Some(viewport) = m.viewport.as_ref() {
+                if let Some(idx) = state.outputs.iter().position(|o| o.global_name == name) {
+                    let o = &state.outputs[idx];
+                    if let Some(viewport) = o.viewport.as_ref() {
                         viewport.destroy();
                     }
-                    if let Some(surface) = m.surface.as_ref() {
+                    if let Some(surface) = o.surface.as_ref() {
                         surface.destroy();
                     }
-                    if let Some(layer_surface) = m.layer_surface.as_ref() {
+                    if let Some(layer_surface) = o.layer_surface.as_ref() {
                         layer_surface.destroy();
                     }
-                    tracing::info!("WlOutput {} removed", m.name);
-                    let resolution = (m.dst_width * m.dst_height) as i64;
-                    state.monitors.swap_remove(idx);
+                    tracing::info!("WlOutput {} removed", o.name);
+                    let resolution = (o.dst_width * o.dst_height) as i64;
+                    state.outputs.swap_remove(idx);
                     state.remove_graph_if_unused(resolution);
                 }
             }
@@ -143,16 +142,16 @@ impl Dispatch<WlOutput, ()> for App {
                 os.name = Some(name);
             }
             wl_output::Event::Done => {
-                if let Some(m) = state.monitors.iter_mut().find(|m| {
-                    m.wl_output.id() == proxy.id()
-                        && m.global_name == state.output_states[os_idx].global_name
+                if let Some(o) = state.outputs.iter_mut().find(|o| {
+                    o.wl_output.id() == proxy.id()
+                        && o.global_name == state.output_states[os_idx].global_name
                 }) {
                     let os = &mut state.output_states[os_idx];
                     if let Some(pixel_size) = os.pixel_size {
-                        m.pixel_size = pixel_size;
+                        o.pixel_size = pixel_size;
                     }
                     if let Some(name) = os.name.as_ref() {
-                        m.name = name.clone();
+                        o.name = name.clone();
                     }
                 } else {
                     if !state.requested_outputs().is_empty()
@@ -172,7 +171,7 @@ impl Dispatch<WlOutput, ()> for App {
                         );
                         return;
                     }
-                    let mut m = Monitor::new(
+                    let mut o = Output::new(
                         proxy.clone(),
                         os.global_name,
                         os.name.as_ref().unwrap().clone(),
@@ -180,21 +179,21 @@ impl Dispatch<WlOutput, ()> for App {
                     );
                     let (wl_surface, zwlr_layer_surface) = crate::wayland::surfaces::create_surface(
                         &state.wl_conn.compositor,
-                        &m.wl_output,
+                        &o.wl_output,
                         &state.wl_conn.layer_shell,
                         &state.wl_conn.qh,
                     );
                     if let Some(vp) = state.wl_conn.viewporter.as_ref() {
-                        m.viewport = Some(vp.get_viewport(&wl_surface, &state.wl_conn.qh, ()));
+                        o.viewport = Some(vp.get_viewport(&wl_surface, &state.wl_conn.qh, ()));
                     }
-                    m.surface = Some(wl_surface);
-                    m.layer_surface = Some(zwlr_layer_surface);
+                    o.surface = Some(wl_surface);
+                    o.layer_surface = Some(zwlr_layer_surface);
                     tracing::info!(
                         "WlOutput {}, name {}, Done: committed",
-                        m.global_name,
-                        m.name
+                        o.global_name,
+                        o.name
                     );
-                    state.monitors.push(m);
+                    state.outputs.push(o);
                     if state.use_hwdec
                         && let Err(e) =
                             state.set_output_dst_size_and_create_graphs(state.scale_policy)
@@ -217,11 +216,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
         _conn: &Connection,
         _qh: &QueueHandle<App>,
     ) {
-        let Some(output_idx) = state
-            .monitors
-            .iter()
-            .position(|o| o.wl_output.id() == *data)
-        else {
+        let Some(output_idx) = state.outputs.iter().position(|o| o.wl_output.id() == *data) else {
             return;
         };
         match event {
@@ -232,34 +227,32 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
             } => {
                 proxy.ack_configure(serial);
 
-                let monitor = if let Some(m) = state.monitors.get_mut(output_idx) {
-                    m
-                } else {
+                let Some(o) = state.outputs.get_mut(output_idx) else {
                     return;
                 };
 
-                monitor.layer_surface_configure = Some((width, height));
-                if let Some(vp) = &monitor.viewport {
+                o.layer_surface_configure = Some((width, height));
+                if let Some(vp) = &o.viewport {
                     vp.set_destination(width as i32, height as i32);
 
                     debug!(
                         "ZwlrLayerSurfaceV1 configure for WlOutput {}: logical_size {}x{} ",
-                        monitor.name, width, height
+                        o.name, width, height
                     );
                 }
 
-                if let Some(surface) = &monitor.surface {
+                if let Some(surface) = &o.surface {
                     surface.commit();
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                let o = &state.monitors[output_idx];
+                let o = &state.outputs[output_idx];
                 state.render_states.remove(&o.wl_output.id());
                 let resolution = (o.dst_width * o.dst_height) as i64;
-                state.monitors.swap_remove(output_idx);
+                state.outputs.swap_remove(output_idx);
                 state.remove_graph_if_unused(resolution);
 
-                if state.monitors.is_empty()
+                if state.outputs.is_empty()
                     && let Some(signal) = &state.main_loop_signal
                 {
                     signal.stop();

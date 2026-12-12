@@ -60,9 +60,9 @@ pub fn bootstrap_gl_egl(args: &Args) -> Result<BootstrapOutput> {
     queue.roundtrip(&mut app)?;
 
     if !app
-        .monitors
+        .outputs
         .iter()
-        .all(|m| m.layer_surface_configure.is_some())
+        .all(|o| o.layer_surface_configure.is_some())
     {
         anyhow::bail!(
             "Compositor did not send zwl_layer_surface_v1.configure within waiting time."
@@ -146,9 +146,9 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     // Dispatch ZwlrLayerSurfaceV1 events
     queue.roundtrip(&mut app)?;
     if !app
-        .monitors
+        .outputs
         .iter()
-        .all(|m| m.layer_surface_configure.is_some())
+        .all(|o| o.layer_surface_configure.is_some())
     {
         anyhow::bail!(
             "Compositor did not send zwl_layer_surface_v1.configure within waiting time."
@@ -157,8 +157,8 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
 
     // Groups identical resolutions so that render_drm_frame reuses
     // a single WlBufferState per contiguous group.
-    app.monitors
-        .sort_by_key(|m| (m.dst_width * m.dst_height) as i64);
+    app.outputs
+        .sort_by_key(|o| (o.dst_width * o.dst_height) as i64);
 
     configure_timing(&app.decoder, &mut app.timing, args.fps);
 
@@ -328,15 +328,15 @@ fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
     let mut egl_ctx = std::ptr::null_mut::<c_void>();
     let mut egl_make_current = true;
 
-    for monitor in app.monitors.iter() {
-        let wl_surface_ptr = if monitor.wl_surface().is_null() {
+    for o in app.outputs.iter() {
+        let wl_surface_ptr = if o.wl_surface().is_null() {
             anyhow::bail!("Could not obtain the native pointer of the wl_surface");
         } else {
-            monitor.wl_surface()
+            o.wl_surface()
         };
 
-        let width = monitor.pixel_size.0 as i32;
-        let height = monitor.pixel_size.1 as i32;
+        let width = o.pixel_size.0 as i32;
+        let height = o.pixel_size.1 as i32;
 
         let (egl_surface, egl_window) =
             unsafe { create_egl_surface(egl_display, wl_surface_ptr, egl_config, width, height)? };
@@ -358,12 +358,12 @@ fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
         }
 
         app.render_states.insert(
-            monitor.wl_output.id(),
+            o.wl_output.id(),
             RenderState::new(
                 egl_display,
                 egl_surface,
                 egl_window,
-                monitor.surface.as_ref().unwrap().clone(),
+                o.surface.as_ref().unwrap().clone(),
                 width,
                 height,
             ),

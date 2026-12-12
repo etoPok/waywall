@@ -36,7 +36,7 @@ impl OutputState {
     }
 }
 
-pub struct Monitor {
+pub struct Output {
     pub wl_output: WlOutput,
     pub global_name: u32,
     pub name: String,
@@ -53,7 +53,7 @@ pub struct Monitor {
     pub occluded: bool,
 }
 
-impl Monitor {
+impl Output {
     pub fn new(
         wl_output: WlOutput,
         global_name: u32,
@@ -84,7 +84,7 @@ impl Monitor {
     }
 }
 
-impl Drop for Monitor {
+impl Drop for Output {
     fn drop(&mut self) {
         if let Some(ls) = self.layer_surface.take() {
             ls.destroy();
@@ -99,18 +99,18 @@ impl Drop for Monitor {
     }
 }
 
-fn set_monitor_occluded(monitors: &mut [Monitor], output: &str, occluded: bool) -> bool {
-    match monitors.iter_mut().find(|m| m.name == output) {
-        Some(m) => {
-            m.occluded = occluded;
+fn mark_output_occluded(outputs: &mut [Output], output: &str, occluded: bool) -> bool {
+    match outputs.iter_mut().find(|o| o.name == output) {
+        Some(o) => {
+            o.occluded = occluded;
             true
         }
         None => false,
     }
 }
 
-fn all_monitors_occluded(monitors: &[Monitor]) -> bool {
-    !monitors.is_empty() && monitors.iter().all(|m| m.occluded)
+fn every_output_occluded(outputs: &[Output]) -> bool {
+    !outputs.is_empty() && outputs.iter().all(|o| o.occluded)
 }
 
 pub struct OcclusionRuntime {
@@ -134,7 +134,7 @@ pub struct App {
     pub wl_conn: WlConnection,
 
     pub output_states: Vec<OutputState>,
-    pub monitors: Vec<Monitor>,
+    pub outputs: Vec<Output>,
     pub main_loop_signal: Option<LoopSignal>,
 
     pub wl_buffer_manager: Option<WlBufferManager>,
@@ -183,7 +183,7 @@ impl App {
             timing,
             requested_outputs: requested_outputs.to_vec(),
             output_states: Vec::new(),
-            monitors: Vec::new(),
+            outputs: Vec::new(),
             wl_buffer_manager: None,
             vaapi_scale_filter_graphs: HashMap::default(),
             main_loop_signal: None,
@@ -208,14 +208,14 @@ impl App {
 
     /// True when every bound output is occluded.
     pub fn all_outputs_occluded(&self) -> bool {
-        all_monitors_occluded(&self.monitors)
+        every_output_occluded(&self.outputs)
     }
 
     /// Set the occlusion state of the bound output with the given compositor output name.
     ///
     /// Outputs that are not bound are ignored.
     pub fn set_output_occluded(&mut self, output: &str, occluded: bool) {
-        set_monitor_occluded(&mut self.monitors, output, occluded);
+        mark_output_occluded(&mut self.outputs, output, occluded);
     }
 
     pub fn set_output_dst_size_and_create_graphs(
@@ -234,30 +234,30 @@ impl App {
 
         self.scale_policy = scale_policy;
 
-        for monitor in self.monitors.iter_mut() {
+        for output in self.outputs.iter_mut() {
             let f = crate::render::drm::scale::scale_factor(
                 scale_policy,
                 frame_width as f64,
                 frame_height as f64,
-                monitor.pixel_size.0 as f64,
-                monitor.pixel_size.1 as f64,
+                output.pixel_size.0 as f64,
+                output.pixel_size.1 as f64,
             );
             let (dst_width, dst_height) =
                 crate::render::drm::scale::scaled_dimensions(frame_width, frame_height, f);
-            monitor.dst_width = dst_width;
-            monitor.dst_height = dst_height;
+            output.dst_width = dst_width;
+            output.dst_height = dst_height;
 
             if let std::collections::hash_map::Entry::Vacant(entry) = self
                 .vaapi_scale_filter_graphs
-                .entry((monitor.dst_width * monitor.dst_height) as i64)
+                .entry((output.dst_width * output.dst_height) as i64)
             {
                 let graph = unsafe {
                     crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph::create(
                         hw_frames_ctx.as_ptr(),
                         frame,
                         self.decoder.time_base,
-                        monitor.dst_width,
-                        monitor.dst_height,
+                        output.dst_width,
+                        output.dst_height,
                         "bgra",
                     )
                 }
@@ -265,8 +265,8 @@ impl App {
 
                 tracing::info!(
                     "VaapiScaleFilterGraph created: dst_w={} dst_h={}",
-                    monitor.dst_width,
-                    monitor.dst_height
+                    output.dst_width,
+                    output.dst_height
                 );
                 entry.insert(graph);
 
@@ -310,7 +310,7 @@ impl App {
         }
 
         if !self
-            .monitors
+            .outputs
             .iter()
             .any(|o| ((o.dst_width * o.dst_height) as i64) == resolution)
         {

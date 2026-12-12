@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::app::bootstrap::CompositorIntegration;
-use crate::app::state::{App, Monitor};
+use crate::app::state::{App, Output};
 use crate::render::shader::Shader;
 use anyhow::Context;
 use calloop::{
@@ -245,14 +245,14 @@ fn on_egl_gl_frame(app: &mut App, frame: *mut AVFrame) {
 }
 
 fn on_egl_gl_frame_occluded(app: &mut App, frame: *mut AVFrame) {
-    render_egl_gl_frame(app, frame, |monitors, i| {
-        !monitors.get(i).is_some_and(|m| m.occluded)
+    render_egl_gl_frame(app, frame, |outputs, i| {
+        !outputs.get(i).is_some_and(|o| o.occluded)
     });
 }
 
 fn render_egl_gl_frame<F>(app: &mut App, frame: *mut AVFrame, should_render: F)
 where
-    F: Fn(&[Monitor], usize) -> bool,
+    F: Fn(&[Output], usize) -> bool,
 {
     let fmt = unsafe { (*frame).format as u32 };
 
@@ -277,13 +277,13 @@ where
 
         crate::render::texture::upload_frame(&gl_ctx.textures, frame);
 
-        for (i, monitor) in app.monitors.iter().enumerate() {
-            if !should_render(&app.monitors, i) {
+        for (i, o) in app.outputs.iter().enumerate() {
+            if !should_render(&app.outputs, i) {
                 continue;
             }
 
-            let monitor_proxy_id = monitor.wl_output.id();
-            let rs = if let Some(rs) = app.render_states.get_mut(&monitor_proxy_id) {
+            let output_proxy_id = o.wl_output.id();
+            let rs = if let Some(rs) = app.render_states.get_mut(&output_proxy_id) {
                 rs
             } else {
                 continue;
@@ -315,7 +315,7 @@ where
 
             gl_ctx.quad.draw();
 
-            rs.surface.frame(&app.wl_conn.qh, monitor_proxy_id);
+            rs.surface.frame(&app.wl_conn.qh, output_proxy_id);
             rs.wl_callback_handled = false;
 
             crate::render::egl::eglSwapBuffers(rs.egl_display, rs.egl_surface);
@@ -332,23 +332,23 @@ fn on_drm_frame(app: &mut App, frame: *mut AVFrame) {
 }
 
 fn on_drm_frame_occluded(app: &mut App, frame: *mut AVFrame) {
-    render_drm_frame(app, frame, |monitors, i| {
-        !monitors.get(i).is_some_and(|m| m.occluded)
+    render_drm_frame(app, frame, |outputs, i| {
+        !outputs.get(i).is_some_and(|o| o.occluded)
     });
 }
 
 fn render_drm_frame<F>(app: &mut App, frame: *mut AVFrame, should_render: F)
 where
-    F: Fn(&[Monitor], usize) -> bool,
+    F: Fn(&[Output], usize) -> bool,
 {
     let wl_buffer_manager = app.wl_buffer_manager.as_mut().unwrap();
     let mut cached: Option<(i64, usize)> = None;
-    for (i, monitor) in app.monitors.iter().enumerate() {
-        if !should_render(&app.monitors, i) {
+    for (i, o) in app.outputs.iter().enumerate() {
+        if !should_render(&app.outputs, i) {
             continue;
         }
 
-        let current_resolution = (monitor.dst_width * monitor.dst_height) as i64;
+        let current_resolution = (o.dst_width * o.dst_height) as i64;
         let wbs_id = match cached {
             Some((res, id)) if res == current_resolution => id,
             _ => {
@@ -365,8 +365,8 @@ where
                 else {
                     tracing::error!(
                         "VaapiScaleFilterGraph not found for resolution {}x{}",
-                        monitor.dst_width,
-                        monitor.dst_height
+                        o.dst_width,
+                        o.dst_height
                     );
                     app.frame_queue.commit_read();
                     app.stop_main_loop();
@@ -396,7 +396,7 @@ where
         };
 
         let wbs = wl_buffer_manager.wbs()[wbs_id].as_ref().unwrap();
-        let surface = monitor.surface.as_ref().unwrap();
+        let surface = o.surface.as_ref().unwrap();
         surface.attach(Some(wbs.wl_buffer()), 0, 0);
         surface.damage_buffer(0, 0, wbs.dst_width(), wbs.dst_height());
         surface.commit();
