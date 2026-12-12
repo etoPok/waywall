@@ -93,31 +93,29 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     let feedback = app.wl_conn.get_default_feedback()?;
 
     // Dispatch events for the required bindings and the dmabuf device
-    queue.roundtrip(&mut app)?;
-
-    if app.wl_conn.main_device.is_none() {
+    if let Err(e) = queue.roundtrip(&mut app) {
         feedback.destroy();
-        anyhow::bail!(
-            "Compositor did not send zwp_linux_dmabuf_feedback_v1.main_device within waiting time."
-        );
+        return Err(e.into());
     }
     feedback.destroy();
 
-    let render_node = if args.use_hwdec {
-        let rn = render_node_from_main_device(app.wl_conn.main_device.as_ref().unwrap())
-            .context("VAAPI requested but no DRM render node was resolved from the compositor")?;
-        debug!("Render node: {}", rn.display());
-        Some(rn)
+    let render_node = if let Some(main_device) = app.wl_conn.main_device.as_ref() {
+        render_node_from_main_device(main_device)
+            .context("VAAPI requested but no DRM render node was resolved from the compositor")?
     } else {
-        None
+        anyhow::bail!(
+            "Compositor did not send zwp_linux_dmabuf_feedback_v1.main_device within waiting time."
+        );
     };
+
+    tracing::info!("Render node: {}", render_node.display());
 
     // Start the decoder before binding outputs so the WlOutput Done handler can
     // create the VaapiScaleFilterGraphs once hw_frames_ctx is available.
     let (ping_source, error_ping_source) = start_decoder(
         &mut app,
         &canonicalize_video_path(&args.video_path)?,
-        render_node,
+        Some(render_node),
     )?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while (app.frame_queue.is_empty() || app.decoder.hw_frames_ctx().is_none())
