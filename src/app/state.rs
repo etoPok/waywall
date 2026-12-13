@@ -262,7 +262,7 @@ impl App {
                         self.decoder.time_base,
                         output.dst_width,
                         output.dst_height,
-                        "bgra",
+                        "bgr0",
                     )
                 }
                 .context("Failed to create VaapiScaleFilterGraph")?;
