@@ -69,30 +69,9 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
                 }
             }
             wl_registry::Event::GlobalRemove { name } => {
-                if let Some(idx) = state
-                    .output_states
-                    .iter()
-                    .position(|os| os.global_name == name)
-                {
-                    state.output_states[idx].wl_output.release();
-                    state.output_states.swap_remove(idx);
-                }
-
-                if let Some(idx) = state.outputs.iter().position(|o| o.global_name == name) {
-                    let o = &state.outputs[idx];
-                    if let Some(viewport) = o.viewport.as_ref() {
-                        viewport.destroy();
-                    }
-                    if let Some(surface) = o.surface.as_ref() {
-                        surface.destroy();
-                    }
-                    if let Some(layer_surface) = o.layer_surface.as_ref() {
-                        layer_surface.destroy();
-                    }
+                if let Some(o) = state.remove_output(name) {
+                    state.remove_graph_if_unused((o.dst_width * o.dst_height) as i64);
                     tracing::info!("WlOutput {} removed", o.name);
-                    let resolution = (o.dst_width * o.dst_height) as i64;
-                    state.outputs.swap_remove(idx);
-                    state.remove_graph_if_unused(resolution);
                 }
             }
             _ => {}
@@ -216,7 +195,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
         _conn: &Connection,
         _qh: &QueueHandle<App>,
     ) {
-        let Some(output_idx) = state.outputs.iter().position(|o| o.wl_output.id() == *data) else {
+        let Some(o_idx) = state.outputs.iter().position(|o| o.wl_output.id() == *data) else {
             return;
         };
         match event {
@@ -227,7 +206,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
             } => {
                 proxy.ack_configure(serial);
 
-                let Some(o) = state.outputs.get_mut(output_idx) else {
+                let Some(o) = state.outputs.get_mut(o_idx) else {
                     return;
                 };
 
@@ -246,13 +225,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                let o = &state.outputs[output_idx];
-                state.render_states.remove(&o.wl_output.id());
-                let resolution = (o.dst_width * o.dst_height) as i64;
-                state.outputs.swap_remove(output_idx);
-                state.remove_graph_if_unused(resolution);
+                if let Some(o) = state.remove_output(state.outputs[o_idx].global_name) {
+                    state.remove_graph_if_unused((o.dst_width * o.dst_height) as i64);
+                    tracing::info!("WlOutput {} removed", o.name);
+                }
 
-                if state.outputs.is_empty()
+                if state.output_states.is_empty()
+                    && state.outputs.is_empty()
                     && let Some(signal) = &state.main_loop_signal
                 {
                     signal.stop();

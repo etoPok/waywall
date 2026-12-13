@@ -18,6 +18,10 @@ use crate::video::frame_queue::FrameQueue;
 use crate::video::timing::Timing;
 use crate::wayland::connection::WlConnection;
 
+/// Buffers `WlOutput` events until `Done` copies them into an [`Output`].
+///
+/// The `WlOutput` is shared with `Output`, so its `Drop` releases it; without
+/// an `Output`, the release must be done manually.
 pub struct OutputState {
     pub wl_output: WlOutput,
     pub global_name: u32,
@@ -316,6 +320,43 @@ impl App {
         {
             self.vaapi_scale_filter_graphs.remove(&resolution);
         }
+    }
+
+    /// Removes the `OutputState` and `Output` with the given global name.
+    ///
+    /// If no `Output` was ever created for the `WlOutput`, the proxy is released
+    /// here; otherwise `Output::drop` performs the release (both handles share
+    /// the same `ObjectId`). The associated `RenderState` is dropped before the
+    /// `Output` so its EGL surface/window does not outlive the `wl_surface`.
+    ///
+    /// Returns the removed `Output`.
+    pub fn remove_output(&mut self, global_name: u32) -> Option<Output> {
+        let o_idx = self
+            .outputs
+            .iter()
+            .position(|o| o.global_name == global_name);
+
+        if let Some(os_idx) = self
+            .output_states
+            .iter()
+            .position(|os| os.global_name == global_name)
+        {
+            // If no Output was ever created, release the WlOutput here.
+            // Otherwise Output::drop owns the release (both handles share the ObjectId).
+            if o_idx.is_none() {
+                self.output_states[os_idx].wl_output.release();
+                self.output_states.swap_remove(os_idx);
+            } else {
+                self.output_states.swap_remove(os_idx);
+            }
+        }
+
+        let o_idx = o_idx?;
+        let o = &self.outputs[o_idx];
+        // With hwdec=no, removing it drops the EGL surface/window before Output::drop
+        // destroys the wl_surface they were created from, and stops frame callbacks.
+        self.render_states.remove(&o.wl_output.id());
+        Some(self.outputs.swap_remove(o_idx))
     }
 
     pub fn stop_main_loop(&self) {
