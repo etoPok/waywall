@@ -361,7 +361,7 @@ fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
                 egl_display,
                 egl_surface,
                 egl_window,
-                o.surface.as_ref().unwrap().clone(),
+                o.wl_surface.clone(),
                 width,
                 height,
             ),

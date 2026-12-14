@@ -115,11 +115,13 @@ impl Dispatch<WlOutput, ()> for App {
                     );
                 }
             }
+
             wl_output::Event::Name { name } => {
                 let os = &mut state.output_states[os_idx];
                 debug!("WlOutput {} name: name={name}", os.global_name);
                 os.name = Some(name);
             }
+
             wl_output::Event::Done => {
                 if let Some(o) = state.outputs.iter_mut().find(|o| {
                     o.wl_output.id() == proxy.id()
@@ -150,23 +152,23 @@ impl Dispatch<WlOutput, ()> for App {
                         );
                         return;
                     }
+                    let (wl_surface, zwlr_layer_surface) = crate::wayland::surfaces::create_surface(
+                        &state.wl_conn.compositor,
+                        proxy,
+                        &state.wl_conn.layer_shell,
+                        &state.wl_conn.qh,
+                    );
                     let mut o = Output::new(
                         proxy.clone(),
                         os.global_name,
                         os.name.as_ref().unwrap().clone(),
                         os.pixel_size.unwrap(),
-                    );
-                    let (wl_surface, zwlr_layer_surface) = crate::wayland::surfaces::create_surface(
-                        &state.wl_conn.compositor,
-                        &o.wl_output,
-                        &state.wl_conn.layer_shell,
-                        &state.wl_conn.qh,
+                        wl_surface,
+                        zwlr_layer_surface,
                     );
                     if let Some(vp) = state.wl_conn.viewporter.as_ref() {
-                        o.viewport = Some(vp.get_viewport(&wl_surface, &state.wl_conn.qh, ()));
+                        o.viewport = Some(vp.get_viewport(&o.wl_surface, &state.wl_conn.qh, ()));
                     }
-                    o.surface = Some(wl_surface);
-                    o.layer_surface = Some(zwlr_layer_surface);
                     tracing::info!(
                         "WlOutput {}, name {}, Done: committed",
                         o.global_name,
@@ -206,10 +208,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
             } => {
                 proxy.ack_configure(serial);
 
-                let Some(o) = state.outputs.get_mut(o_idx) else {
-                    return;
-                };
-
+                let o = &mut state.outputs[o_idx];
                 o.layer_surface_configure = Some((width, height));
                 if let Some(vp) = &o.viewport {
                     vp.set_destination(width as i32, height as i32);
@@ -220,9 +219,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
                     );
                 }
 
-                if let Some(surface) = &o.surface {
-                    surface.commit();
-                }
+                o.wl_surface.commit();
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 if let Some(o) = state.remove_output(state.outputs[o_idx].global_name) {

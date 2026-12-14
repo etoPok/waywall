@@ -44,8 +44,8 @@ pub struct Output {
     pub wl_output: WlOutput,
     pub global_name: u32,
     pub name: String,
-    pub surface: Option<WlSurface>,
-    pub layer_surface: Option<ZwlrLayerSurfaceV1>,
+    pub wl_surface: WlSurface,
+    pub zwlr_layer_surface: ZwlrLayerSurfaceV1,
     pub viewport: Option<WpViewport>,
     pub layer_surface_configure: Option<(u32, u32)>,
 
@@ -63,14 +63,16 @@ impl Output {
         global_name: u32,
         name: String,
         pixel_size: (u32, u32),
+        wl_surface: WlSurface,
+        zwlr_layer_surface: ZwlrLayerSurfaceV1,
     ) -> Self {
         Self {
             wl_output,
             global_name,
             name,
             pixel_size,
-            surface: None,
-            layer_surface: None,
+            wl_surface,
+            zwlr_layer_surface,
             viewport: None,
             layer_surface_configure: None,
             dst_width: 0,
@@ -80,22 +82,14 @@ impl Output {
     }
 
     pub fn wl_surface(&self) -> *mut std::ffi::c_void {
-        if let Some(surface) = self.surface.as_ref() {
-            surface.id().as_ptr() as *mut std::ffi::c_void
-        } else {
-            std::ptr::null_mut()
-        }
+        self.wl_surface.id().as_ptr() as *mut std::ffi::c_void
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        if let Some(ls) = self.layer_surface.take() {
-            ls.destroy();
-        }
-        if let Some(s) = self.surface.take() {
-            s.destroy();
-        }
+        self.zwlr_layer_surface.destroy();
+        self.wl_surface.destroy();
         if let Some(vp) = self.viewport.take() {
             vp.destroy();
         }

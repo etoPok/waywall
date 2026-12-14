@@ -396,10 +396,10 @@ where
         };
 
         let wbs = wl_buffer_manager.wbs()[wbs_id].as_ref().unwrap();
-        let surface = o.surface.as_ref().unwrap();
-        surface.attach(Some(wbs.wl_buffer()), 0, 0);
-        surface.damage_buffer(0, 0, wbs.dst_width(), wbs.dst_height());
-        surface.commit();
+        o.wl_surface.attach(Some(wbs.wl_buffer()), 0, 0);
+        o.wl_surface
+            .damage_buffer(0, 0, wbs.dst_width(), wbs.dst_height());
+        o.wl_surface.commit();
     }
 
     app.frame_queue.commit_read();
