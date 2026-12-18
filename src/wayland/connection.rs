@@ -20,7 +20,7 @@ pub struct WlConnection {
 
     pub compositor: WlCompositor,
     pub layer_shell: ZwlrLayerShellV1,
-    pub viewporter: Option<WpViewporter>,
+    pub viewporter: WpViewporter,
 
     // DMA-BUF
     pub dmabuf: Option<ZwpLinuxDmabufV1>,
@@ -34,6 +34,7 @@ impl WlConnection {
         qh: QueueHandle<crate::app::state::App>,
         compositor: WlCompositor,
         layer_shell: ZwlrLayerShellV1,
+        viewporter: WpViewporter,
     ) -> Self {
         Self {
             conn,
@@ -41,7 +42,7 @@ impl WlConnection {
             qh,
             compositor,
             layer_shell,
-            viewporter: None,
+            viewporter,
             dmabuf: None,
             main_device: None,
         }
@@ -60,7 +61,7 @@ impl WlConnection {
     pub fn bind_required_protocol_extensions(
         globals: &GlobalList,
         queue: &EventQueue<crate::app::state::App>,
-    ) -> Result<(WlCompositor, ZwlrLayerShellV1)> {
+    ) -> Result<(WlCompositor, ZwlrLayerShellV1, WpViewporter)> {
         let qh = queue.handle();
         let compositor = globals
             .bind(&qh, 4..=5, ())
@@ -70,16 +71,11 @@ impl WlConnection {
             .bind(&qh, 1..=4, ())
             .context("Compositor does not support zwlr_layer_shell_v1")?;
 
-        Ok((compositor, layer_shell))
-    }
-
-    pub fn bind_wp_viewporter(&mut self) -> Result<()> {
-        let viewporter = self
-            .globals
-            .bind(&self.qh, 1..=1, ())
+        let viewporter = globals
+            .bind(&qh, 1..=1, ())
             .context("Compositor does not support wp_viewporter")?;
-        self.viewporter = Some(viewporter);
-        Ok(())
+
+        Ok((compositor, layer_shell, viewporter))
     }
 
     pub fn bind_zwp_linux_dmabuf_v1(&mut self) -> Result<()> {

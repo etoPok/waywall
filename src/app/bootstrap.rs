@@ -176,10 +176,16 @@ fn common_connection(
     requested_outputs: &[String],
 ) -> Result<(App, EventQueue<App>, EventLoop<'static, App>)> {
     let (conn, globals, queue) = WlConnection::connect()?;
-    let (wl_compositor, layer_shell) =
+    let (wl_compositor, layer_shell, viewporter) =
         WlConnection::bind_required_protocol_extensions(&globals, &queue)?;
-    let mut wl_conn = WlConnection::new(conn, globals, queue.handle(), wl_compositor, layer_shell);
-    wl_conn.bind_wp_viewporter()?;
+    let wl_conn = WlConnection::new(
+        conn,
+        globals,
+        queue.handle(),
+        wl_compositor,
+        layer_shell,
+        viewporter,
+    );
 
     let event_loop: EventLoop<'static, App> =
         EventLoop::try_new().context("Error creating event loop")?;

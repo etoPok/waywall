@@ -166,9 +166,11 @@ impl Dispatch<WlOutput, ()> for App {
                         wl_surface,
                         zwlr_layer_surface,
                     );
-                    if let Some(vp) = state.wl_conn.viewporter.as_ref() {
-                        o.viewport = Some(vp.get_viewport(&o.wl_surface, &state.wl_conn.qh, ()));
-                    }
+                    o.viewport = Some(state.wl_conn.viewporter.get_viewport(
+                        &o.wl_surface,
+                        &state.wl_conn.qh,
+                        (),
+                    ));
                     tracing::info!(
                         "WlOutput {}, name {}, Done: committed",
                         o.global_name,
