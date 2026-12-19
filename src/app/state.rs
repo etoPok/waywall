@@ -26,7 +26,7 @@ pub struct OutputState {
     pub wl_output: WlOutput,
     pub global_name: u32,
     pub name: Option<String>,
-    pub pixel_size: Option<(u32, u32)>,
+    pub pixel_size: Option<(i32, i32)>,
 }
 
 impl OutputState {
@@ -49,7 +49,7 @@ pub struct Output {
     pub viewport: Option<WpViewport>,
     pub layer_surface_configure: Option<(u32, u32)>,
 
-    pub pixel_size: (u32, u32),
+    pub pixel_size: (i32, i32),
 
     pub dst_width: i32,
     pub dst_height: i32,
@@ -62,7 +62,7 @@ impl Output {
         wl_output: WlOutput,
         global_name: u32,
         name: String,
-        pixel_size: (u32, u32),
+        pixel_size: (i32, i32),
         wl_surface: WlSurface,
         zwlr_layer_surface: ZwlrLayerSurfaceV1,
     ) -> Self {

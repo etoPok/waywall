@@ -15,10 +15,6 @@ use crate::compositor::{
     hyprland::Hyprland,
 };
 use crate::render::drm::node::render_node_from_main_device;
-use crate::render::egl::{
-    create_egl_ctx, create_egl_surface, eglDestroyContext, eglDestroySurface, eglMakeCurrent,
-    eglSwapInterval, init_egl_display, wl_egl_window_destroy,
-};
 use crate::render::state::{GlContext, RenderState};
 use crate::video::decoder::Decoder;
 use crate::video::timing::Timing;
@@ -64,9 +60,7 @@ pub fn bootstrap_gl_egl(args: &Args) -> Result<BootstrapOutput> {
         .iter()
         .all(|o| o.layer_surface_configure.is_some())
     {
-        anyhow::bail!(
-            "Compositor did not send zwl_layer_surface_v1.configure within waiting time."
-        );
+        anyhow::bail!("ZwlrLayerSurfaceV1 configuration not received.");
     }
 
     initialize_gl_egl(&mut app)?;
@@ -148,9 +142,7 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
         .iter()
         .all(|o| o.layer_surface_configure.is_some())
     {
-        anyhow::bail!(
-            "Compositor did not send zwl_layer_surface_v1.configure within waiting time."
-        );
+        anyhow::bail!("ZwlrLayerSurfaceV1 configuration not received.");
     }
 
     // Groups identical resolutions so that render_drm_frame reuses
@@ -328,49 +320,49 @@ fn start_decoder(
 
 fn initialize_gl_egl(app: &mut App) -> Result<(), anyhow::Error> {
     let wl_display = app.wl_conn.wl_display();
-    let (egl_display, egl_config) = unsafe { init_egl_display(wl_display)? };
+    let (egl_display, egl_config) = unsafe { crate::render::egl::init_egl_display(wl_display)? };
     let mut egl_ctx = std::ptr::null_mut::<c_void>();
-    let mut egl_make_current = true;
 
-    for o in app.outputs.iter() {
-        let wl_surface_ptr = if o.wl_surface().is_null() {
+    for (i, o) in app.outputs.iter().enumerate() {
+        let wl_surface_ptr = o.wl_surface();
+        if wl_surface_ptr.is_null() {
             anyhow::bail!("Could not obtain the native pointer of the wl_surface");
-        } else {
-            o.wl_surface()
         };
 
-        let width = o.pixel_size.0 as i32;
-        let height = o.pixel_size.1 as i32;
-
-        let (egl_surface, egl_window) =
-            unsafe { create_egl_surface(egl_display, wl_surface_ptr, egl_config, width, height)? };
+        let (egl_surface, egl_window) = unsafe {
+            crate::render::egl::create_egl_surface(
+                egl_display,
+                wl_surface_ptr,
+                egl_config,
+                o.pixel_size.0,
+                o.pixel_size.1,
+            )?
+        };
 
         // check eglMakeCurrent with the first available RenderState to avoid resource creation and
         // destruction
-        if egl_make_current {
+        if i == 0 {
             unsafe {
-                egl_ctx = create_egl_ctx(egl_display, egl_config)?;
-                if eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_ctx) == 0 {
-                    wl_egl_window_destroy(egl_window);
-                    eglDestroySurface(egl_display, egl_surface);
-                    eglDestroyContext(egl_display, egl_ctx);
+                egl_ctx = crate::render::egl::create_egl_ctx(egl_display, egl_config)?;
+                if crate::render::egl::eglMakeCurrent(
+                    egl_display,
+                    egl_surface,
+                    egl_surface,
+                    egl_ctx,
+                ) == 0
+                {
+                    crate::render::egl::wl_egl_window_destroy(egl_window);
+                    crate::render::egl::eglDestroySurface(egl_display, egl_surface);
+                    crate::render::egl::eglDestroyContext(egl_display, egl_ctx);
                     anyhow::bail!("eglMakeCurrent failed");
                 }
-                eglSwapInterval(egl_display, 0);
+                crate::render::egl::eglSwapInterval(egl_display, 0);
             }
-            egl_make_current = false;
         }
 
         app.render_states.insert(
             o.wl_output.id(),
-            RenderState::new(
-                egl_display,
-                egl_surface,
-                egl_window,
-                o.wl_surface.clone(),
-                width,
-                height,
-            ),
+            RenderState::new(egl_display, egl_surface, egl_window, o.wl_surface.clone()),
         );
     }
 

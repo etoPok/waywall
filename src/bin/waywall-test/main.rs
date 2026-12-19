@@ -213,7 +213,7 @@ where
                 gl_ctx.egl_ctx,
             );
 
-            gl::Viewport(0, 0, rs.width, rs.height);
+            gl::Viewport(0, 0, o.pixel_size.0, o.pixel_size.1);
             gl::ClearColor(0.0, 0.0, 0.0, 1.0);
             gl::Clear(gl::COLOR_BUFFER_BIT);
 

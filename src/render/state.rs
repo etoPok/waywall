@@ -13,9 +13,6 @@ pub struct RenderState {
 
     pub surface: wayland_client::protocol::wl_surface::WlSurface,
     pub wl_callback_handled: bool,
-
-    pub width: i32,
-    pub height: i32,
 }
 
 impl Drop for RenderState {
@@ -32,15 +29,12 @@ impl Drop for RenderState {
     }
 }
 
-#[allow(dead_code)]
 impl RenderState {
     pub fn new(
         egl_display: *mut c_void,
         egl_surface: *mut c_void,
         egl_window: *mut c_void,
         surface: wayland_client::protocol::wl_surface::WlSurface,
-        width: i32,
-        height: i32,
     ) -> Self {
         Self {
             egl_display,
@@ -48,8 +42,6 @@ impl RenderState {
             egl_window,
             surface,
             wl_callback_handled: true,
-            width,
-            height,
         }
     }
 
@@ -57,8 +49,6 @@ impl RenderState {
         unsafe {
             wl_egl_window_resize(self.egl_window, width, height, 0, 0);
         }
-        self.width = width;
-        self.height = height;
     }
 }
 

@@ -106,19 +106,17 @@ impl Dispatch<WlOutput, ()> for App {
                     && f.contains(wayland_client::protocol::wl_output::Mode::Current)
                 {
                     let os = &mut state.output_states[os_idx];
-                    os.pixel_size = Some((width as u32, height as u32));
+                    os.pixel_size = Some((width, height));
                     debug!(
                         "WlOutput {} mode: pixel_size {}x{}",
-                        os.global_name,
-                        os.pixel_size.as_ref().unwrap().0,
-                        os.pixel_size.as_ref().unwrap().1
+                        os.global_name, width, height
                     );
                 }
             }
 
             wl_output::Event::Name { name } => {
                 let os = &mut state.output_states[os_idx];
-                debug!("WlOutput {} name: name={name}", os.global_name);
+                debug!("WlOutput {} name: {name}", os.global_name);
                 os.name = Some(name);
             }
 
@@ -211,10 +209,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
                 proxy.ack_configure(serial);
 
                 let o = &mut state.outputs[o_idx];
-                o.layer_surface_configure = Some((width, height));
                 if let Some(vp) = &o.viewport {
                     vp.set_destination(width as i32, height as i32);
-
+                    o.layer_surface_configure = Some((width, height));
                     debug!(
                         "ZwlrLayerSurfaceV1 configure for WlOutput {}: logical_size {}x{} ",
                         o.name, width, height
