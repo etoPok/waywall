@@ -93,11 +93,8 @@ ffmpeg -i original.mp4 \
 
 ## Known limitations
 
-- **Resize not implemented**: monitor resolution changes do not
-  resize `wl_egl_window`.
-
-- **4K at 60fps video performance via EGL/GL**: `--hwdec no` may cause
-  indefinite frame drops due to GPU upload overhead. Whenever possible, use `--hwdec vaapi` to improve performance.
+- **4K at 60fps video performance via EGL/GL**: `--hwdec no` may cause indefinite frame drops due to GPU upload overhead.
+ Use `--fps` to lower the fps and/or, whenever possible, `--hwdec vaapi` to improve performance.
 
 ## Troubleshooting
 
