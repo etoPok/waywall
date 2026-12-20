@@ -1,4 +1,3 @@
-use tracing::{debug, error};
 use wayland_backend::client::ObjectId;
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
@@ -107,16 +106,18 @@ impl Dispatch<WlOutput, ()> for App {
                 {
                     let os = &mut state.output_states[os_idx];
                     os.pixel_size = Some((width, height));
-                    debug!(
+                    tracing::debug!(
                         "WlOutput {} mode: pixel_size {}x{}",
-                        os.global_name, width, height
+                        os.global_name,
+                        width,
+                        height
                     );
                 }
             }
 
             wl_output::Event::Name { name } => {
                 let os = &mut state.output_states[os_idx];
-                debug!("WlOutput {} name: {name}", os.global_name);
+                tracing::debug!("WlOutput {} name: {name}", os.global_name);
                 os.name = Some(name);
             }
 
@@ -126,8 +127,18 @@ impl Dispatch<WlOutput, ()> for App {
                         && o.global_name == state.output_states[os_idx].global_name
                 }) {
                     let os = &mut state.output_states[os_idx];
-                    if let Some(pixel_size) = os.pixel_size {
+                    if let Some(pixel_size) = os.pixel_size
+                        && pixel_size != o.pixel_size
+                    {
                         o.pixel_size = pixel_size;
+                        if let Some(rs) = state.render_states.get_mut(&o.wl_output.id()) {
+                            rs.resize(o.pixel_size.0, o.pixel_size.1);
+                            tracing::info!(
+                                "WlOutput Done: wl_egl_window_resize with {}x{}",
+                                o.pixel_size.0,
+                                o.pixel_size.1
+                            );
+                        }
                     }
                     if let Some(name) = os.name.as_ref() {
                         o.name = name.clone();
@@ -212,9 +223,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
                 if let Some(vp) = &o.viewport {
                     vp.set_destination(width as i32, height as i32);
                     o.layer_surface_configure = Some((width, height));
-                    debug!(
+                    tracing::info!(
                         "ZwlrLayerSurfaceV1 configure for WlOutput {}: logical_size {}x{} ",
-                        o.name, width, height
+                        o.name,
+                        width,
+                        height
                     );
                 }
 
@@ -268,13 +281,13 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for App {
     ) {
         match event {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
-                debug!(
+                tracing::debug!(
                     "zwp_linux_buffer_params_v1 created successfully: {:?}",
                     buffer.id()
                 );
             }
             zwp_linux_buffer_params_v1::Event::Failed => {
-                error!("zwp_linux_buffer_params_v1 failed to create");
+                tracing::error!("zwp_linux_buffer_params_v1 failed to create");
             }
             _ => {}
         }

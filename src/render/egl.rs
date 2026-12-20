@@ -47,7 +47,6 @@ unsafe extern "C" {
     pub fn wl_egl_window_create(surface: *mut c_void, width: c_int, height: c_int) -> *mut c_void;
     pub fn wl_egl_window_destroy(egl_window: *mut c_void);
     pub fn wl_egl_window_resize(
-        // unused but kept for resize support
         egl_window: *mut c_void,
         width: c_int,
         height: c_int,

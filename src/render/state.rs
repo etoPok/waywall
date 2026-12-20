@@ -45,6 +45,9 @@ impl RenderState {
         }
     }
 
+    /// Resize the EGL window of the Wayland surface
+    ///
+    /// Must be called when the wl_output updates the mode dimensions
     pub fn resize(&mut self, width: i32, height: i32) {
         unsafe {
             wl_egl_window_resize(self.egl_window, width, height, 0, 0);
