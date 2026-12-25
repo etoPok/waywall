@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::compositor::WorkspaceId;
 use crate::compositor::{Compositor, CompositorEvent, ReadEvent, request::wait_for_shutdown};
 use anyhow::Context;
 
@@ -46,7 +47,7 @@ impl Niri {
 
         match event {
             niri_ipc::Event::WorkspaceActivated { id, focused: _ } => {
-                Some(CompositorEvent::ActiveWorkspace(id as i64))
+                Some(CompositorEvent::ActiveWorkspace(id.to_string()))
             }
             _ => {
                 tracing::info!("Unexpected Niri Event: {}", line);
@@ -171,7 +172,7 @@ impl Compositor for Niri {
         let _ = tx.send(ReadEvent::ReaderKilled(()));
     }
 
-    fn active_workspace(&self) -> anyhow::Result<i64> {
+    fn active_workspace(&self) -> anyhow::Result<WorkspaceId> {
         use std::io::{BufRead, BufReader, Write};
 
         let mut stream = UnixStream::connect(&self.socket_dir)?;
@@ -190,7 +191,7 @@ impl Compositor for Niri {
             Ok(niri_ipc::Response::Workspaces(workspaces)) => workspaces
                 .iter()
                 .find(|w| w.is_focused)
-                .map(|w| w.id as i64)
+                .map(|w| w.id.to_string())
                 .context("No active workspace found"),
             Ok(other) => {
                 anyhow::bail!("Unexpected response: {:?}", other);

@@ -69,9 +69,9 @@ impl<C: Compositor> OcclusionTracker<C> {
         active_output: OutputId,
         active_workspace: WorkspaceId,
         active_toplevel: Option<ToplevelId>,
-        toplevels: &[(String, bool, i64, i64)],
-        workspaces: &[(i64, String)],
-        outputs: &[(i64, String, i64, bool)],
+        toplevels: &[(String, bool, WorkspaceId, i64)],
+        workspaces: &[(WorkspaceId, String)],
+        outputs: &[(i64, String, WorkspaceId, bool)],
     ) -> anyhow::Result<Self> {
         Ok(Self {
             compositor,
@@ -80,11 +80,11 @@ impl<C: Compositor> OcclusionTracker<C> {
             active_toplevel,
             toplevels: toplevels
                 .iter()
-                .map(|t| (t.0.clone(), Toplevel::new(t.0.clone(), t.1, t.2)))
+                .map(|t| (t.0.clone(), Toplevel::new(t.0.clone(), t.1, t.2.clone())))
                 .collect(),
             workspaces: workspaces
                 .iter()
-                .map(|w| (w.0, Workspace::new(w.0, w.1.clone())))
+                .map(|w| (w.0.clone(), Workspace::new(w.0.clone(), w.1.clone())))
                 .collect(),
             outputs: outputs
                 .iter()
@@ -98,7 +98,7 @@ impl<C: Compositor> OcclusionTracker<C> {
                         o.1.clone(),
                         Output {
                             name: o.1.clone(),
-                            active_workspace: o.2,
+                            active_workspace: o.2.clone(),
                             lock: toplevels.iter().any(|t| t.2 == o.2 && t.1),
                         },
                     ))
@@ -117,7 +117,7 @@ impl<C: Compositor> OcclusionTracker<C> {
         } else {
             self.toplevels.insert(
                 id.clone(),
-                Toplevel::new(id.clone(), false, self.active_workspace),
+                Toplevel::new(id.clone(), false, self.active_workspace.clone()),
             );
             Ok(())
         }
@@ -230,7 +230,7 @@ impl<C: Compositor> OcclusionTracker<C> {
         }
         let current_output_id = current_workspace.output.clone();
         let target_output_id = target_workspace.output.clone();
-        self.toplevels.get_mut(toplevel_id).unwrap().workspace = *target_workspace_id;
+        self.toplevels.get_mut(toplevel_id).unwrap().workspace = target_workspace_id.clone();
         if current_output_id != target_output_id {
             if !self.outputs.contains_key(&current_output_id) {
                 anyhow::bail!(
@@ -296,8 +296,8 @@ impl<C: Compositor> OcclusionTracker<C> {
                     "OcclusionTracker.active_workspace: the workspace to activate does not exist on the active output"
                 )
             }
-            self.active_workspace = workspace_to_active.id;
-            active_output.active_workspace = workspace_to_active.id;
+            self.active_workspace = workspace_to_active.id.clone();
+            active_output.active_workspace = workspace_to_active.id.clone();
         }
         let active_output_id = self.active_output.clone();
         self.recompute_lock(&active_output_id);
@@ -312,7 +312,8 @@ impl<C: Compositor> OcclusionTracker<C> {
                 .outputs
                 .get(&self.active_output)
                 .context("OcclusionTracker.add_output: the active output does not exist")?
-                .active_workspace;
+                .active_workspace
+                .clone();
             self.outputs.insert(
                 output.clone(),
                 Output {
@@ -389,7 +390,7 @@ impl<C: Compositor> OcclusionTracker<C> {
             .context(
                 "OcclusionTracker.focus_output: the output to activate or focus does not exist",
             )?
-            .active_workspace = *workspace_id;
+            .active_workspace = workspace_id.clone();
         workspace_to_move.output = output_id.clone();
         self.active_output = output_id.clone();
         Ok(())
@@ -414,8 +415,8 @@ impl<C: Compositor> OcclusionTracker<C> {
             )
         }
         self.workspaces.insert(
-            *workspace_id,
-            Workspace::new(*workspace_id, self.active_output.clone()),
+            workspace_id.clone(),
+            Workspace::new(workspace_id.clone(), self.active_output.clone()),
         );
         Ok(())
     }
@@ -437,8 +438,8 @@ impl<C: Compositor> OcclusionTracker<C> {
             self.outputs
                 .get_mut(&active_workspace.output)
                 .context("OcclusionTracker.destroy_workspace: the active output does not exist")?
-                .active_workspace = active_workspace.id;
-            self.active_workspace = active_workspace.id;
+                .active_workspace = active_workspace.id.clone();
+            self.active_workspace = active_workspace.id.clone();
         }
         Ok(())
     }
@@ -506,7 +507,7 @@ impl<C: Compositor> OcclusionTracker<C> {
         let Some(output) = self.outputs.get(output_id) else {
             return;
         };
-        let active_workspace = output.active_workspace;
+        let active_workspace = output.active_workspace.clone();
         let locked = self
             .toplevels
             .values()

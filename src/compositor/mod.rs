@@ -13,7 +13,7 @@ mod request;
 
 pub type OutputId = String;
 pub type ToplevelId = String;
-pub type WorkspaceId = i64;
+pub type WorkspaceId = String;
 
 pub struct CompositorEventReader {
     dispatchers: Vec<ReadEventHandler>,

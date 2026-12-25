@@ -67,30 +67,42 @@ impl Hyprland {
                 let id = data.to_string();
                 Some(CompositorEvent::OutputRemoved(id))
             }
-            "focusedmon" => {
+            // >>output_name,workspace_address
+            "focusedmonv2" => {
                 let (o_id, w_id) = data.split_once(',')?;
-                let w_id: i64 = w_id.parse().ok()?;
-                Some(CompositorEvent::OutputFocused(o_id.to_string(), w_id))
+                let w_id = w_id.strip_prefix("0x").unwrap_or(w_id);
+                Some(CompositorEvent::OutputFocused(
+                    o_id.to_string(),
+                    w_id.to_string(),
+                ))
             }
 
-            "workspace" => {
-                let id: i64 = data.parse().ok()?;
-                Some(CompositorEvent::ActiveWorkspace(id))
+            // >>workspace_id,workspace_address
+            "workspacev2" => {
+                let (_, w_address) = data.split_once(',')?;
+                let w_address = w_address.strip_prefix("0x").unwrap_or(w_address);
+                Some(CompositorEvent::ActiveWorkspace(w_address.to_string()))
             }
+            // >>workspace_id,workspace_address
             "createworkspacev2" => {
-                let (id, _) = data.split_once(',')?;
-                let id: i64 = id.parse().ok()?;
-                Some(CompositorEvent::WorkspaceCreated(id))
+                let (_, w_address) = data.split_once(',')?;
+                let w_address = w_address.strip_prefix("0x").unwrap_or(w_address);
+                Some(CompositorEvent::WorkspaceCreated(w_address.to_string()))
             }
+            // >>workspace_id,workspace_address
             "destroyworkspacev2" => {
-                let (id, _) = data.split_once(',')?;
-                let id: i64 = id.parse().ok()?;
-                Some(CompositorEvent::WorkspaceDestroyed(id))
+                let (_, w_address) = data.split_once(',')?;
+                let w_address = w_address.strip_prefix("0x").unwrap_or(w_address);
+                Some(CompositorEvent::WorkspaceDestroyed(w_address.to_string()))
             }
-            "moveworkspace" => {
-                let (w_id, o_id) = data.split_once(',')?;
-                let w_id: i64 = w_id.parse().ok()?;
-                Some(CompositorEvent::WorkspaceMoved(w_id, o_id.to_string()))
+            // >>workspace_id,workspace_address,output_name
+            "moveworkspacev2" => {
+                let (w_address, o_id) = data.split_once(',')?.1.split_once(',')?;
+                let w_address = w_address.strip_prefix("0x").unwrap_or(w_address);
+                Some(CompositorEvent::WorkspaceMoved(
+                    w_address.to_string(),
+                    o_id.to_string(),
+                ))
             }
 
             "openwindow" => {
@@ -106,11 +118,16 @@ impl Hyprland {
                 let data = data.strip_prefix("0x").unwrap_or(data);
                 Some(CompositorEvent::CloseToplevel(data.to_string()))
             }
+            // >>window_address,workspace_id,workspace_address
             "movewindowv2" => {
-                let (t_id, w_id) = data.split_once(',')?;
-                let w_id = w_id.split_once(',')?.0;
-                let w_id: i64 = w_id.parse().ok()?;
-                Some(CompositorEvent::ToplevelMoved(t_id.to_string(), w_id))
+                let (t_id, w_address) = data.split_once(',')?;
+                let t_id = t_id.strip_prefix("0x").unwrap_or(t_id);
+                let w_address = w_address.split_once(',')?.1;
+                let w_address = w_address.strip_prefix("0x").unwrap_or(w_address);
+                Some(CompositorEvent::ToplevelMoved(
+                    t_id.to_string(),
+                    w_address.to_string(),
+                ))
             }
             "fullscreen" => match data {
                 "1" => Some(CompositorEvent::Fullscreen(true)),
@@ -134,7 +151,7 @@ impl Hyprland {
         OcclusionTracker::new(
             compositor,
             active_output.1.clone(),
-            active_output.2, // active workspace
+            active_output.2.clone(), // active workspace
             active_toplevel,
             clients.as_slice(),
             workspaces.as_slice(),
@@ -151,19 +168,23 @@ impl Hyprland {
                 let address = client["address"]
                     .as_str()
                     .context("missing client address")?;
-                let address = address.strip_prefix("0x").unwrap_or(address);
+                let address = address.strip_prefix("0x").unwrap_or(address).to_string();
                 let fullscreen = client["fullscreen"]
                     .as_u64()
                     .context("missing client fullscreen")?;
                 let is_fullscreen = fullscreen >= 2;
-                let workspace = client["workspace"]["id"]
-                    .as_i64()
-                    .context("missing client workspace id")?;
+                let workspace_address = client["workspace"]["address"]
+                    .as_str()
+                    .context("missing workspace address")?;
+                let workspace_address = workspace_address
+                    .strip_prefix("0x")
+                    .unwrap_or(workspace_address)
+                    .to_string();
                 let output = client["monitor"]
                     .as_i64()
                     .context("missing client monitor")?;
 
-                Ok((address.to_string(), is_fullscreen, workspace, output))
+                Ok((address, is_fullscreen, workspace_address, output))
             })
             .collect::<anyhow::Result<Vec<_>>>()
     }
@@ -289,7 +310,8 @@ impl Compositor for Hyprland {
             b"j/activeworkspace",
             Framing::UntilEof,
         )?;
-        v["id"].as_i64().context("missing workspace id")
+        let address = v["address"].as_str().context("missing workspace address")?;
+        Ok(address.strip_prefix("0x").unwrap_or(address).to_string())
     }
 
     fn active_output(&self) -> anyhow::Result<String> {
@@ -331,10 +353,14 @@ impl Compositor for Hyprland {
                 let id = m["id"].as_i64().context("missing output id")?;
                 let name = m["name"].as_str().context("missing output name")?;
                 let focused = m["focused"].as_bool().context("missing output focused")?;
-                let acitve_workspace = m["activeWorkspace"]["id"]
-                    .as_i64()
-                    .context("missing output active workspace id")?;
-                Ok((id, name.to_string(), acitve_workspace, focused))
+                let active_workspace_address = m["activeWorkspace"]["address"]
+                    .as_str()
+                    .context("missing workspace address")?;
+                let active_workspace_address = active_workspace_address
+                    .strip_prefix("0x")
+                    .unwrap_or(active_workspace_address)
+                    .to_string();
+                Ok((id, name.to_string(), active_workspace_address, focused))
             })
             .collect::<anyhow::Result<Vec<_>>>()
     }
@@ -349,11 +375,13 @@ impl Compositor for Hyprland {
             .context("Hyprland monitors response is not an array")?
             .iter()
             .map(|m| {
-                let id = m["id"].as_i64().context("missing workspace id")?;
+                let address = m["address"].as_str().context("missing workspace address")?;
+                let address = address.strip_prefix("0x").unwrap_or(address).to_string();
                 let output = m["monitor"]
                     .as_str()
-                    .context("missing workspace output name")?;
-                Ok((id, output.to_string()))
+                    .context("missing workspace output name")?
+                    .to_string();
+                Ok((address, output))
             })
             .collect::<anyhow::Result<Vec<_>>>()
     }
@@ -383,10 +411,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_workspace_event() {
+    fn parses_workspacev2_event() {
         assert!(matches!(
-            Hyprland::parse_event("workspace>>3"),
-            Some(CompositorEvent::ActiveWorkspace(3))
+            Hyprland::parse_event("workspacev2>>1,0x55e1234"),
+            Some(CompositorEvent::ActiveWorkspace(ref w)) if w == "55e1234"
+        ));
+        assert!(matches!(
+            Hyprland::parse_event("workspacev2>>1,55e1234"),
+            Some(CompositorEvent::ActiveWorkspace(ref w)) if w == "55e1234"
         ));
     }
 
@@ -409,32 +441,32 @@ mod tests {
     #[test]
     fn parses_focused_monitor_event() {
         assert!(matches!(
-            Hyprland::parse_event("focusedmon>>eDP-1,3"),
-            Some(CompositorEvent::OutputFocused(ref id, 3)) if id == "eDP-1"
+            Hyprland::parse_event("focusedmonv2>>eDP-1,0x55e1234"),
+            Some(CompositorEvent::OutputFocused(ref o, ref w)) if o == "eDP-1" && w == "55e1234"
         ));
     }
 
     #[test]
     fn parses_create_workspace_v2_event() {
         assert!(matches!(
-            Hyprland::parse_event("createworkspacev2>>-98,special:hidden:2"),
-            Some(CompositorEvent::WorkspaceCreated(-98))
+            Hyprland::parse_event("createworkspacev2>>1,0x55e1234"),
+            Some(CompositorEvent::WorkspaceCreated(ref w)) if w == "55e1234"
         ));
     }
 
     #[test]
     fn parses_destroy_workspace_v2_event() {
         assert!(matches!(
-            Hyprland::parse_event("destroyworkspacev2>>-98,special:hidden:2"),
-            Some(CompositorEvent::WorkspaceDestroyed(-98))
+            Hyprland::parse_event("destroyworkspacev2>>1,0x55e1234"),
+            Some(CompositorEvent::WorkspaceDestroyed(ref w)) if w == "55e1234"
         ));
     }
 
     #[test]
-    fn parses_move_workspace_event() {
+    fn parses_move_workspace_v2_event() {
         assert!(matches!(
-            Hyprland::parse_event("moveworkspace>>3,eDP-1"),
-            Some(CompositorEvent::WorkspaceMoved(3, ref id)) if id == "eDP-1"
+            Hyprland::parse_event("moveworkspacev2>>1,0x55e1234,eDP-1"),
+            Some(CompositorEvent::WorkspaceMoved(ref w, ref o)) if w == "55e1234" && o == "eDP-1"
         ));
     }
 
@@ -449,7 +481,7 @@ mod tests {
     #[test]
     fn parses_active_window_v2_event() {
         assert!(matches!(
-            Hyprland::parse_event("activewindowv2>>55952ac54350"),
+            Hyprland::parse_event("activewindowv2>>0x55952ac54350"),
             Some(CompositorEvent::ActiveToplevel(ref id)) if id == "55952ac54350"
         ));
     }
@@ -465,8 +497,8 @@ mod tests {
     #[test]
     fn parses_move_window_v2_event() {
         assert!(matches!(
-            Hyprland::parse_event("movewindowv2>>55952ac54350,-98,special:hidden:2"),
-            Some(CompositorEvent::ToplevelMoved(ref id, -98)) if id == "55952ac54350"
+            Hyprland::parse_event("movewindowv2>>0x55952ac54350,1,0x55e1234"),
+            Some(CompositorEvent::ToplevelMoved(ref t, ref w)) if t == "55952ac54350" && w == "55e1234"
         ));
     }
 
@@ -491,28 +523,18 @@ mod tests {
     #[test]
     fn ignores_malformed_event() {
         assert!(Hyprland::parse_event("no-separator-here").is_none());
-        assert!(Hyprland::parse_event("workspace>>abc").is_none());
-        assert!(Hyprland::parse_event("focusedmon>>eDP-1").is_none());
+        assert!(Hyprland::parse_event("workspacev2>>1").is_none());
+        assert!(Hyprland::parse_event("focusedmonv2>>eDP-1").is_none());
+        assert!(Hyprland::parse_event("moveworkspacev2>>1,0x55e1234").is_none());
         assert!(Hyprland::parse_event("movewindowv2>>0x1,3").is_none());
+        assert!(Hyprland::parse_event("workspace>>3").is_none());
+        assert!(Hyprland::parse_event("focusedmon>>eDP-1,3").is_none());
+        assert!(Hyprland::parse_event("moveworkspace>>3,eDP-1").is_none());
     }
 
     #[test]
     #[ignore = "requires active Hyprland session"]
-    fn active_workspace_request_returns_workspace_id() {
-        if !hyprland_env_available() {
-            return;
-        }
-
-        let hyprland = Hyprland::connect().expect("Hyprland::connect() failed");
-        let id = hyprland
-            .active_workspace()
-            .expect("active_workspace request failed");
-        assert_ne!(id, 0, "active workspace id should not be 0");
-    }
-
-    #[test]
-    #[ignore = "requires active Hyprland session"]
-    fn active_output_request_returns_output_name() {
+    fn active_requests_return_active_output_workspace_and_toplevel() {
         if !hyprland_env_available() {
             return;
         }
@@ -522,52 +544,91 @@ mod tests {
             .active_output()
             .expect("active_output request failed");
         assert!(!name.is_empty(), "active output name should not be empty");
-    }
 
-    #[test]
-    #[ignore = "requires active Hyprland session"]
-    fn active_toplevel_request_succeeds() {
-        if !hyprland_env_available() {
-            return;
-        }
+        let id = hyprland
+            .active_workspace()
+            .expect("active_workspace request failed");
+        assert!(
+            !id.is_empty(),
+            "active workspace address should not be empty"
+        );
+        assert!(
+            !id.starts_with("0x"),
+            "active workspace address should not have a 0x prefix"
+        );
 
-        let hyprland = Hyprland::connect().expect("Hyprland::connect() failed");
-        let _toplevel = hyprland
+        if let Some(address) = hyprland
             .active_toplevel()
-            .expect("active_toplevel request failed");
+            .expect("active_toplevel request failed")
+        {
+            assert!(
+                !address.is_empty(),
+                "active toplevel address should not be empty"
+            );
+            assert!(
+                !address.starts_with("0x"),
+                "active toplevel address should not have a 0x prefix"
+            );
+        }
     }
 
     #[test]
     #[ignore = "requires active Hyprland session"]
-    fn outputs_request_returns_outputs() {
+    fn list_requests_return_outputs_workspaces_and_clients() {
         if !hyprland_env_available() {
             return;
         }
 
         let hyprland = Hyprland::connect().expect("Hyprland::connect() failed");
         let outputs = hyprland.outputs().expect("outputs request failed");
+        let workspaces = hyprland.workspaces().expect("workspaces request failed");
+        let clients =
+            Hyprland::clients(hyprland.request_socket_path()).expect("clients request failed");
+
         assert!(!outputs.is_empty(), "expected at least one monitor");
         assert!(
             outputs.iter().filter(|o| o.3).count() <= 1,
             "at most one monitor should be focused"
         );
-        for (_, name, _, _) in &outputs {
-            assert!(!name.is_empty(), "monitor name should not be empty");
-        }
-    }
-
-    #[test]
-    #[ignore = "requires active Hyprland session"]
-    fn workspaces_request_returns_workspaces() {
-        if !hyprland_env_available() {
-            return;
-        }
-
-        let hyprland = Hyprland::connect().expect("Hyprland::connect() failed");
-        let workspaces = hyprland.workspaces().expect("workspaces request failed");
         assert!(!workspaces.is_empty(), "expected at least one workspace");
-        for (_, output) in &workspaces {
+
+        for (_, name, active_workspace, _) in &outputs {
+            assert!(!name.is_empty(), "monitor name should not be empty");
+            assert!(
+                !active_workspace.is_empty() && !active_workspace.starts_with("0x"),
+                "output active workspace address should not be empty or have a 0x prefix"
+            );
+            assert!(
+                workspaces.iter().any(|w| w.0 == *active_workspace),
+                "output active workspace should be in workspaces"
+            );
+        }
+
+        for (address, output) in &workspaces {
+            assert!(
+                !address.is_empty() && !address.starts_with("0x"),
+                "workspace address should not be empty or have a 0x prefix"
+            );
             assert!(!output.is_empty(), "workspace output should not be empty");
+        }
+
+        for (address, _, workspace_address, monitor_id) in &clients {
+            assert!(
+                !address.is_empty() && !address.starts_with("0x"),
+                "client address should not be empty or have a 0x prefix"
+            );
+            assert!(
+                !workspace_address.is_empty() && !workspace_address.starts_with("0x"),
+                "client workspace address should not be empty or have a 0x prefix"
+            );
+            assert!(
+                workspaces.iter().any(|w| w.0 == *workspace_address),
+                "client workspace should be in workspaces"
+            );
+            assert!(
+                outputs.iter().any(|o| o.0 == *monitor_id),
+                "client monitor should be in outputs"
+            );
         }
     }
 
@@ -649,7 +710,7 @@ mod tests {
         loop_handle: calloop::LoopHandle<'static, crate::app::state::App>,
     ) -> anyhow::Result<crate::app::state::App> {
         let (conn, globals, queue) = crate::wayland::connection::WlConnection::connect()?;
-        let (compositor, layer_shell) =
+        let (compositor, layer_shell, viewporter) =
             crate::wayland::connection::WlConnection::bind_required_protocol_extensions(
                 &globals, &queue,
             )?;
@@ -659,6 +720,7 @@ mod tests {
             queue.handle(),
             compositor,
             layer_shell,
+            viewporter,
         );
 
         let mut app = crate::app::state::App::new(
