@@ -73,32 +73,24 @@ impl Drop for WlBufferState {
     }
 }
 
+const WBS_COUNT: usize = 3;
+
 pub struct WlBufferManager {
     qh: QueueHandle<crate::app::state::App>,
     dmabuf: ZwpLinuxDmabufV1,
     desc: *mut AVFrame,
     used_wbs: usize,
-    max_wbs_count: usize,
-    wbs: Vec<Option<WlBufferState>>,
+    wbs: [Option<WlBufferState>; WBS_COUNT],
 }
 
 impl WlBufferManager {
-    pub fn new(
-        qh: QueueHandle<crate::app::state::App>,
-        dmabuf: ZwpLinuxDmabufV1,
-        max_wbs_count: usize,
-    ) -> Self {
-        {
-            let mut buffers = Vec::with_capacity(max_wbs_count);
-            buffers.push(None);
-            Self {
-                qh,
-                dmabuf,
-                desc: std::ptr::null_mut(),
-                used_wbs: 0,
-                max_wbs_count,
-                wbs: buffers,
-            }
+    pub fn new(qh: QueueHandle<crate::app::state::App>, dmabuf: ZwpLinuxDmabufV1) -> Self {
+        Self {
+            qh,
+            dmabuf,
+            desc: std::ptr::null_mut(),
+            used_wbs: 0,
+            wbs: std::array::from_fn(|_| None),
         }
     }
 
@@ -106,48 +98,11 @@ impl WlBufferManager {
         self.used_wbs
     }
 
-    pub fn max_wbs_count(&self) -> usize {
-        self.max_wbs_count
-    }
-
-    pub fn wbs(&self) -> &[Option<WlBufferState>] {
-        self.wbs.as_slice()
-    }
-
-    /// Raise the maximum number of `WlBufferState`s that may be used.
-    ///
-    /// The new maximum is applied only when it is greater than the current
-    /// number of slots in `wbs`; otherwise the call is ignored. Callers raise
-    /// the cap in steps as new `VaapiScaleFilterGraph`s are created.
-    ///
-    /// # Note
-    ///
-    /// Slots are appended lazily and are never removed from `wbs`, so the
-    /// vector keeps its length for the rest of the program's lifetime. If all
-    /// available slots are used, `wbs.len()` stays at the largest maximum ever
-    /// applied, even after the corresponding graphs are removed. Lowering the
-    /// maximum cannot shrink the vector, so this method is only called to
-    /// increase it.
-    pub fn set_max_wbs_count(&mut self, new_max: usize) {
-        if new_max <= self.wbs.len() {
-            return;
-        }
-
-        self.max_wbs_count = new_max;
-    }
-
-    fn try_get_next_buffer_idx(&self) -> Option<usize> {
-        if self.used_wbs < self.max_wbs_count && self.wbs.len() == self.used_wbs {
-            return Some(self.wbs.len());
-        }
-        None
+    pub fn wbs(&self) -> &[Option<WlBufferState>; WBS_COUNT] {
+        &self.wbs
     }
 
     pub fn get_unused_wbs_idx(&self) -> Option<usize> {
-        if let Some(idx) = self.try_get_next_buffer_idx() {
-            return Some(idx);
-        }
-
         self.wbs
             .iter()
             .position(|wbs| wbs.as_ref().is_none_or(|wbs| !wbs.in_use))
@@ -194,7 +149,7 @@ impl WlBufferManager {
     /// has not yet sent `wl_buffer.release`);
     /// empty DRM descriptor or with `object_index` out of range; failure of
     /// `av_hwframe_map()` or `av_frame_ref()`.
-    pub unsafe fn use_wl_buffer(
+    pub unsafe fn add_params_and_create_wl_buffer(
         &mut self,
         wbs_idx: usize,
         frame: *const AVFrame,
@@ -203,21 +158,12 @@ impl WlBufferManager {
             anyhow::bail!("frame is null");
         }
 
-        match self.wbs.get(wbs_idx) {
-            Some(Some(wbs)) => {
-                if wbs.in_use {
-                    anyhow::bail!("WlBufferState in use");
-                }
-            }
-            Some(None) => {}
-            None => {
-                if self.try_get_next_buffer_idx() != Some(wbs_idx) {
-                    anyhow::bail!("wlBufferState not found");
-                }
-                self.wbs.push(None);
-            }
+        let Some(wbs_slot) = self.wbs.get_mut(wbs_idx) else {
+            anyhow::bail!("wbs_idx out of range");
+        };
+        if wbs_slot.as_ref().is_some_and(|wbs| wbs.in_use) {
+            anyhow::bail!("WlBufferState in use");
         }
-        let wbs_slot = &mut self.wbs[wbs_idx];
 
         let desc = unsafe { *map_drm(&mut self.desc, frame)? };
         let params = self.dmabuf.create_params(&self.qh, ());

@@ -108,12 +108,11 @@ fn main() -> anyhow::Result<()> {
             .filter(|wbs| wbs.in_use())
             .count();
         info!(
-            "total_buffers={}/{}, used_wbs={}, used_wbs_calculated={}, max_wbs_count={}",
+            "total_buffers={}/{}, used_wbs={}, used_wbs_calculated={}",
             total,
             wl_buffer_manager.wbs().len(),
             wl_buffer_manager.used_wbs(),
             used_wbs,
-            wl_buffer_manager.max_wbs_count()
         );
     } else {
         info!(
@@ -268,58 +267,38 @@ where
     }
 
     let wl_buffer_manager = app.wl_buffer_manager.as_mut().unwrap();
-    let mut cached: Option<(i64, usize)> = None;
+    let Some(wbs_id) = wl_buffer_manager.get_unused_wbs_idx() else {
+        app.frame_queue.commit_read();
+        app.dropped_frames += 1;
+        return;
+    };
+    let Some(vaapi_scale_filter_graph) = app.vaapi_scale_filter_graph.as_mut() else {
+        tracing::error!("VaapiScaleFilterGraph not found");
+        app.frame_queue.commit_read();
+        app.stop_main_loop();
+        return;
+    };
+    let dst_frame = match unsafe { vaapi_scale_filter_graph.convert(frame) } {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::error!("convert failed: {e:#}");
+            app.frame_queue.commit_read();
+            app.stop_main_loop();
+            return;
+        }
+    };
+    if let Err(e) = unsafe { wl_buffer_manager.add_params_and_create_wl_buffer(wbs_id, dst_frame) }
+    {
+        tracing::error!("use_wl_buffer failed: {e:#}");
+        app.frame_queue.commit_read();
+        app.stop_main_loop();
+        return;
+    }
+
     for (i, o) in app.outputs.iter().enumerate() {
         if !should_render(&app.outputs, i) {
             continue;
         }
-
-        let current_resolution = (o.dst_width * o.dst_height) as i64;
-        let wbs_id = match cached {
-            Some((res, id)) if res == current_resolution => id,
-            _ => {
-                let Some(wbs_id) = wl_buffer_manager.get_unused_wbs_idx() else {
-                    if i > 0 {
-                        break;
-                    }
-                    app.frame_queue.commit_read();
-                    app.dropped_frames += 1;
-                    return;
-                };
-                let Some(vaapi_scale_filter_graph) =
-                    app.vaapi_scale_filter_graphs.get_mut(&current_resolution)
-                else {
-                    tracing::error!(
-                        "VaapiScaleFilterGraph not found for resolution {}x{}",
-                        o.dst_width,
-                        o.dst_height
-                    );
-                    app.frame_queue.commit_read();
-                    app.stop_main_loop();
-                    return;
-                };
-
-                let dst_frame = match unsafe { vaapi_scale_filter_graph.convert(frame) } {
-                    Ok(f) => f,
-                    Err(e) => {
-                        tracing::error!("convert failed: {e:#}");
-                        app.frame_queue.commit_read();
-                        app.stop_main_loop();
-                        return;
-                    }
-                };
-
-                if let Err(e) = unsafe { wl_buffer_manager.use_wl_buffer(wbs_id, dst_frame) } {
-                    tracing::error!("use_wl_buffer failed: {e:#}");
-                    app.frame_queue.commit_read();
-                    app.stop_main_loop();
-                    return;
-                }
-
-                cached = Some((current_resolution, wbs_id));
-                wbs_id
-            }
-        };
 
         let wbs = wl_buffer_manager.wbs()[wbs_id].as_ref().unwrap();
         o.wl_surface.attach(Some(wbs.wl_buffer()), 0, 0);

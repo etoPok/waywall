@@ -105,7 +105,7 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     tracing::info!("Render node: {}", render_node.display());
 
     // Start the decoder before binding outputs so the WlOutput Done handler can
-    // create the VaapiScaleFilterGraphs once hw_frames_ctx is available.
+    // create the VaapiScaleFilterGraph once hw_frames_ctx is available.
     let (ping_source, error_ping_source) = start_decoder(
         &mut app,
         &canonicalize_video_path(&args.video_path)?,
@@ -125,7 +125,6 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     app.wl_buffer_manager = Some(crate::render::drm::frame::WlBufferManager::new(
         app.wl_conn.qh.clone(),
         app.wl_conn.dmabuf.as_ref().unwrap().clone(),
-        0,
     ));
 
     app.bind_all_global_list_wl_output();
@@ -144,11 +143,6 @@ pub fn bootstrap_drm(args: &Args) -> Result<BootstrapOutput> {
     {
         anyhow::bail!("ZwlrLayerSurfaceV1 configuration not received.");
     }
-
-    // Groups identical resolutions so that render_drm_frame reuses
-    // a single WlBufferState per contiguous group.
-    app.outputs
-        .sort_by_key(|o| (o.dst_width * o.dst_height) as i64);
 
     configure_timing(&app.decoder, &mut app.timing, args.fps);
 

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Context;
 use calloop::{LoopHandle, LoopSignal};
 use wayland_backend::client::ObjectId;
 use wayland_client::Proxy;
@@ -51,9 +50,6 @@ pub struct Output {
 
     pub pixel_size: (i32, i32),
 
-    pub dst_width: i32,
-    pub dst_height: i32,
-
     pub occluded: bool,
 }
 
@@ -75,8 +71,6 @@ impl Output {
             zwlr_layer_surface,
             viewport: None,
             layer_surface_configure: None,
-            dst_width: 0,
-            dst_height: 0,
             occluded: false,
         }
     }
@@ -136,7 +130,9 @@ pub struct App {
     pub main_loop_signal: Option<LoopSignal>,
 
     pub wl_buffer_manager: Option<WlBufferManager>,
-    pub vaapi_scale_filter_graphs: HashMap<i64, VaapiScaleFilterGraph>,
+
+    /// Converts the frame to the format compatible with the master resolution
+    pub vaapi_scale_filter_graph: Option<VaapiScaleFilterGraph>,
 
     /// Present only when output occlusion detection is enabled.
     pub occlusion: Option<OcclusionRuntime>,
@@ -183,7 +179,7 @@ impl App {
             output_states: Vec::new(),
             outputs: Vec::new(),
             wl_buffer_manager: None,
-            vaapi_scale_filter_graphs: HashMap::default(),
+            vaapi_scale_filter_graph: None,
             main_loop_signal: None,
             occlusion: None,
             use_hwdec: false,
@@ -216,62 +212,69 @@ impl App {
         mark_output_occluded(&mut self.outputs, output, occluded);
     }
 
-    pub fn set_output_dst_size_and_create_graphs(
-        &mut self,
-        scale_policy: ScalePolicy,
-    ) -> anyhow::Result<()> {
-        let frame = self
-            .frame_queue
-            .try_get_read_slot()
-            .context("Frame not available for set ScalePolicy")?;
-        let (frame_width, frame_height) = unsafe { ((*frame).width, (*frame).height) };
-        let hw_frames_ctx = match self.decoder.hw_frames_ctx() {
-            Some(hwf) => hwf,
-            None => anyhow::bail!("hw_frames_ctx not initialized"),
-        };
+    /// Recreates the VaapiScaleFilterGraph only when the master dimensions change
+    pub fn update_vaapi_scale_filter_graph(&mut self) -> anyhow::Result<()> {
+        if !self.use_hwdec {
+            return Ok(());
+        }
 
-        self.scale_policy = scale_policy;
-
-        for output in self.outputs.iter_mut() {
-            let f = crate::render::drm::scale::scale_factor(
-                scale_policy,
-                frame_width as f64,
-                frame_height as f64,
-                output.pixel_size.0 as f64,
-                output.pixel_size.1 as f64,
+        let Some(hw_frames_ctx) = self.decoder.hw_frames_ctx() else {
+            anyhow::bail!(
+                "Cannot create VaapiScaleFilterGraph for resolution: hw_frames_ctx not initialized "
             );
-            let (dst_width, dst_height) =
-                crate::render::drm::scale::scaled_dimensions(frame_width, frame_height, f);
-            output.dst_width = dst_width;
-            output.dst_height = dst_height;
-
-            if let std::collections::hash_map::Entry::Vacant(entry) = self
-                .vaapi_scale_filter_graphs
-                .entry((output.dst_width * output.dst_height) as i64)
-            {
-                let graph = unsafe {
-                    crate::render::drm::vaapi_scale_filter_graph::VaapiScaleFilterGraph::create(
-                        hw_frames_ctx.as_ptr(),
-                        frame,
-                        self.decoder.time_base,
-                        output.dst_width,
-                        output.dst_height,
-                        "bgr0",
-                    )
-                }
-                .context("Failed to create VaapiScaleFilterGraph")?;
-
-                tracing::info!(
-                    "VaapiScaleFilterGraph created: dst_w={} dst_h={}",
-                    output.dst_width,
-                    output.dst_height
-                );
-                entry.insert(graph);
-
-                let wl_buffer_manager = self.wl_buffer_manager.as_mut().unwrap();
-                wl_buffer_manager.set_max_wbs_count(wl_buffer_manager.max_wbs_count() + 2);
+        };
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while self.frame_queue.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
+        let Some(frame) = self.frame_queue.try_get_read_slot() else {
+            anyhow::bail!("Cannot create VaapiScaleFilterGraph: frame queue is empty");
+        };
+
+        let (sw, sh) = unsafe { ((*frame).width, (*frame).height) };
+        let f_master = crate::render::drm::scale::f_master(
+            sw as f64,
+            sh as f64,
+            self.scale_policy,
+            self.outputs
+                .iter()
+                .map(|o| o.pixel_size)
+                .collect::<Vec<(i32, i32)>>()
+                .as_slice(),
+        );
+        let (dst_w, dst_h) = crate::render::drm::scale::scale(sw, sh, f_master);
+
+        // Only recreate the graph when the master dimensions change.
+        // With ScalePolicy::Native the source is constant, so the graph never changes.
+        if let Some(vaapi_scale_filter_graph) = self.vaapi_scale_filter_graph.as_ref()
+            && vaapi_scale_filter_graph.dst_w() == dst_w
+            && vaapi_scale_filter_graph.dst_h() == dst_h
+        {
+            return Ok(());
+        }
+
+        if let Some(vaapi_scale_filter_graph) = self.vaapi_scale_filter_graph.take() {
+            drop(vaapi_scale_filter_graph);
+        }
+        self.vaapi_scale_filter_graph = Some(unsafe {
+            VaapiScaleFilterGraph::create(
+                hw_frames_ctx.as_ptr(),
+                frame,
+                self.decoder.time_base,
+                dst_w,
+                dst_h,
+                "bgr0",
+            )?
+        });
+
+        tracing::info!(
+            "VaapiScaleFilterGraph updated: dst_w={}, dst_h={}",
+            self.vaapi_scale_filter_graph.as_ref().unwrap().dst_w(),
+            self.vaapi_scale_filter_graph.as_ref().unwrap().dst_h()
+        );
+
         Ok(())
     }
 
@@ -299,20 +302,6 @@ impl App {
                     );
                 }
             }
-        }
-    }
-
-    pub fn remove_graph_if_unused(&mut self, resolution: i64) {
-        if !self.use_hwdec || self.wl_buffer_manager.is_none() {
-            return;
-        }
-
-        if !self
-            .outputs
-            .iter()
-            .any(|o| ((o.dst_width * o.dst_height) as i64) == resolution)
-        {
-            self.vaapi_scale_filter_graphs.remove(&resolution);
         }
     }
 

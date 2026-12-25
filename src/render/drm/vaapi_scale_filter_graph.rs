@@ -4,6 +4,8 @@ use ffmpeg_sys_next::*;
 
 pub struct VaapiScaleFilterGraph {
     dst: *mut AVFrame,
+    dst_w: i32,
+    dst_h: i32,
     graph: *mut AVFilterGraph,
     src_ctx: *mut AVFilterContext,
     sink_ctx: *mut AVFilterContext,
@@ -30,8 +32,8 @@ impl VaapiScaleFilterGraph {
         hw_frames_ctx: *mut AVBufferRef,
         frame: *const AVFrame,
         time_base: ffmpeg_sys_next::AVRational,
-        dst_width: i32,
-        dst_height: i32,
+        dst_w: i32,
+        dst_h: i32,
         dst_fmt: &str,
     ) -> anyhow::Result<Self> {
         unsafe {
@@ -68,7 +70,7 @@ impl VaapiScaleFilterGraph {
             ))?;
             let scale_args = std::ffi::CString::new(format!(
                 "w={}:h={}:format={}:out_range=full",
-                dst_width, dst_height, dst_fmt
+                dst_w, dst_h, dst_fmt
             ))?;
             let params = av_buffersrc_parameters_alloc();
             // override src_args
@@ -198,6 +200,8 @@ impl VaapiScaleFilterGraph {
 
             Ok(VaapiScaleFilterGraph {
                 dst,
+                dst_w,
+                dst_h,
                 graph,
                 src_ctx,
                 sink_ctx,
@@ -236,6 +240,14 @@ impl VaapiScaleFilterGraph {
 
             Ok(self.dst)
         }
+    }
+
+    pub fn dst_w(&self) -> i32 {
+        self.dst_w
+    }
+
+    pub fn dst_h(&self) -> i32 {
+        self.dst_h
     }
 }
 

@@ -69,8 +69,10 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
             }
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(o) = state.remove_output(name) {
-                    state.remove_graph_if_unused((o.dst_width * o.dst_height) as i64);
                     tracing::info!("WlOutput {} removed", o.name);
+                }
+                if let Err(e) = state.update_vaapi_scale_filter_graph() {
+                    state.error = Some(e);
                 }
             }
             _ => {}
@@ -122,15 +124,23 @@ impl Dispatch<WlOutput, ()> for App {
             }
 
             wl_output::Event::Done => {
-                if let Some(o) = state.outputs.iter_mut().find(|o| {
+                if let Some(o_idx) = state.outputs.iter().position(|o| {
                     o.wl_output.id() == proxy.id()
                         && o.global_name == state.output_states[os_idx].global_name
                 }) {
-                    let os = &mut state.output_states[os_idx];
-                    if let Some(pixel_size) = os.pixel_size
-                        && pixel_size != o.pixel_size
+                    if let Some(pixel_size) = state.output_states[os_idx].pixel_size
+                        && pixel_size != state.outputs[o_idx].pixel_size
                     {
-                        o.pixel_size = pixel_size;
+                        state.outputs[o_idx].pixel_size = pixel_size;
+
+                        // Update the filter graph for the HW pipeline
+                        if let Err(e) = state.update_vaapi_scale_filter_graph() {
+                            state.error = Some(e);
+                            return;
+                        }
+
+                        // Resize the OpenGL surface for the SW pipeline
+                        let o = &state.outputs[o_idx];
                         if let Some(rs) = state.render_states.get_mut(&o.wl_output.id()) {
                             rs.resize(o.pixel_size.0, o.pixel_size.1);
                             tracing::info!(
@@ -140,8 +150,8 @@ impl Dispatch<WlOutput, ()> for App {
                             );
                         }
                     }
-                    if let Some(name) = os.name.as_ref() {
-                        o.name = name.clone();
+                    if let Some(name) = state.output_states[os_idx].name.as_ref() {
+                        state.outputs[o_idx].name = name.clone();
                     }
                 } else {
                     if !state.requested_outputs().is_empty()
@@ -186,10 +196,9 @@ impl Dispatch<WlOutput, ()> for App {
                         o.name
                     );
                     state.outputs.push(o);
-                    if state.use_hwdec
-                        && let Err(e) =
-                            state.set_output_dst_size_and_create_graphs(state.scale_policy)
-                    {
+
+                    // Update the filter graph with the new WlOutput's resolution
+                    if let Err(e) = state.update_vaapi_scale_filter_graph() {
                         state.error = Some(e);
                     }
                 }
@@ -235,8 +244,10 @@ impl Dispatch<ZwlrLayerSurfaceV1, ObjectId> for App {
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 if let Some(o) = state.remove_output(state.outputs[o_idx].global_name) {
-                    state.remove_graph_if_unused((o.dst_width * o.dst_height) as i64);
                     tracing::info!("WlOutput {} removed", o.name);
+                }
+                if let Err(e) = state.update_vaapi_scale_filter_graph() {
+                    state.error = Some(e);
                 }
 
                 if state.output_states.is_empty()
